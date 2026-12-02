@@ -63,10 +63,13 @@ Every call flows through the same pipeline before any domain logic runs:
   Buyer request
        │
        ▼
-  [SEC-GATE-3]  Replay detection — deduplicate client_request_id
+  [Schema]      Every string input bounded to its format (token, client_request_id, family_id, period, intent_id)
        │
        ▼
   [Auth]        RS256 token validation → identity confirmed or AUTH_FAILED
+       │
+       ▼
+  [SEC-GATE-3]  Replay detection — deduplicate client_request_id per authenticated buyer
        │
        ▼
   [Policy]      Surface denylist → entitlement check → scope check (Default-Deny)
@@ -95,7 +98,9 @@ Each request-path gate rejects on failure. One honest caveat to the diagram abov
 - **`client_request_id`** (the replay-guard deduplication key) is **required by default** on every
   authenticated surface since v0.9.0 — a request without it is rejected, so SEC-GATE-3 cannot be
   bypassed by omission. An operator can explicitly opt out for legacy clients with
-  `MCP_REQUIRE_IDEMPOTENCY_KEY=0`, which reopens that bypass.
+  `MCP_REQUIRE_IDEMPOTENCY_KEY=0`, which reopens that bypass. The presence check runs before auth;
+  the deduplication runs after it and is scoped to the authenticated buyer, so a caller can only
+  consume its own ids and two buyers may use the same id.
 
 The rate-limit stage covers **every** authenticated tool — the read surfaces, `create_intent`,
 and `revoke_intent` — so no authenticated surface bypasses it.
