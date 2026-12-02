@@ -2,16 +2,16 @@ import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { EXIT_NOT_CONFIGURED, EXIT_OK, EXIT_USAGE, runAdagentsCli } from "../src/adcp/cli.js";
+import { EXIT_NOT_CONFIGURED, EXIT_OK, EXIT_SELF_POINTER, EXIT_USAGE, runAdagentsCli } from "../src/adcp/cli.js";
 import { ADCP_CONFIG_FILE } from "../src/adcp/config.js";
 import { adagentsValidator, TEST_ADCP_CONFIG } from "./helpers/adcp-schema.js";
 
 const tempDirs: string[] = [];
 
-function configDir(withConfig: boolean): string {
+function configDir(withConfig: boolean, overrides: Partial<typeof TEST_ADCP_CONFIG> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "adcp-cli-"));
   tempDirs.push(dir);
-  if (withConfig) writeFileSync(join(dir, ADCP_CONFIG_FILE), JSON.stringify(TEST_ADCP_CONFIG));
+  if (withConfig) writeFileSync(join(dir, ADCP_CONFIG_FILE), JSON.stringify({ ...TEST_ADCP_CONFIG, ...overrides }));
   return dir;
 }
 
@@ -33,6 +33,16 @@ describe("gam-seller-adagents pointer", () => {
     const pointer = JSON.parse(out);
     expect(pointer.authoritative_location).toBe("https://seller.example.com/.well-known/adagents.json");
     expect(adagentsValidator()(pointer).valid).toBe(true);
+  });
+
+  it("refuses a self-pointer when the node host is the publisher domain", () => {
+    const { code, out, err } = run(["pointer"], configDir(true, { agent_url: "https://example.com/mcp" }));
+    expect(code).toBe(EXIT_SELF_POINTER);
+    expect(code).not.toBe(EXIT_USAGE);
+    expect(code).not.toBe(EXIT_NOT_CONFIGURED);
+    expect(out).toBe("");
+    expect(err).toMatch(/no pointer is needed/);
+    expect(err).toMatch(/serve the node's document at its root/);
   });
 
   it("explains that discovery is off when adcp.json is absent", () => {
