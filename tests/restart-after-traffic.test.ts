@@ -6,7 +6,8 @@ import { AuditLedger, createMemoryLedger } from "../src/audit/ledger.js";
 import { createMemoryAnchor, HeadHashAnchor, verifyAfterRestore } from "../src/audit/anchor.js";
 import { PseudonymService } from "../src/audit/pseudonym.js";
 import { EventClass } from "../src/audit/event.js";
-import { anchorHead, verifyRestoredLedger } from "../src/server.js";
+import { anchorHead, startGamRefresh, verifyRestoredLedger } from "../src/server.js";
+import type { GamForecastSource } from "../src/forecast/gam-source.js";
 
 // Regression: a node that served ANY audited traffic after its last anchor could not restart.
 // Boot anchors the head and appends an ANCHORING event (so the head moves past the anchor at
@@ -127,5 +128,38 @@ describe("RESTORE event across restarts", () => {
 
     expect(() => boot()).toThrow(/ledger integrity check failed/);
     expect(classes(open())).not.toContain(EventClass.RESTORE);
+  });
+});
+
+describe("fresh live-GAM node restarts before its first hourly anchor", () => {
+  let dir: string;
+  const p = (name: string) => join(dir, name);
+  const gamSource = {
+    refresh: async () => ({ ok: 0, failed: 4, skipped: 0, errors: [] }),
+    snapshotSize: () => 0,
+  } as unknown as GamForecastSource;
+  const boot = async (): Promise<AuditLedger> => {
+    const ledger = new AuditLedger(p("ledger.json"), new PseudonymService(p("pk.json")));
+    const anchor = new HeadHashAnchor(p("anchor.json"));
+    verifyRestoredLedger(ledger, anchor);
+    anchorHead(ledger, anchor);
+    await startGamRefresh(gamSource, ledger, anchor);
+    return ledger;
+  };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "gam-first-boot-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("the initial snapshot fill is anchored, so a restart with no buyer traffic verifies", async () => {
+    await boot();
+
+    const restarted = await boot();
+
+    expect(restarted.allEntries().map((e) => e.event_class)).toContain(EventClass.RESTORE);
+    expect(restarted.replayVerify().valid).toBe(true);
   });
 });

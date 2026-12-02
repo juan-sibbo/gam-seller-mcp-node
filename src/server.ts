@@ -865,7 +865,7 @@ async function main() {
   process.stderr.write("GAM Seller MCP Node started (stdio; dev context, read-only MVP, G5 signed 04/07/26)\n");
 }
 
-export { buildServer, anchorHead, sweepExpiredIntents, verifyRestoredLedger, refreshGamSnapshot };
+export { buildServer, anchorHead, sweepExpiredIntents, verifyRestoredLedger, refreshGamSnapshot, startGamRefresh };
 export type { ServerDeps };
 
 // Only boot when executed directly — importing buildServer (tests, tooling) must not
