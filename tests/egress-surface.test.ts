@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { readdirSync, readFileSync } from "fs";
+import { readFileSync } from "fs";
 import { join, relative } from "path";
-import { fileURLToPath } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { buildServer } from "../src/server.js";
@@ -19,6 +18,7 @@ import { EntitlementStore, TEST_ENTITLEMENTS_DEMO_CONFIG } from "../src/policy/e
 import { RateLimiter } from "../src/rate-limiter/limiter.js";
 import { createMemoryLedger } from "../src/audit/ledger.js";
 import { ReplayGuard } from "../src/audit/replay.js";
+import { collectTsFiles, srcDir, stripComments } from "./support/source-scan.js";
 
 // Network egress contract — declared and bounded egress, not "egress deny-all".
 //
@@ -38,29 +38,6 @@ import { ReplayGuard } from "../src/audit/replay.js";
 // enters the codebase (global fetch, network modules, non-literal dynamic imports), which is
 // what a reviewer needs to be told about. It replaces an older grep for the text "fetch(" that
 // passed while the TSA backend POSTed through an injected fetch reference.
-
-const srcDir = join(fileURLToPath(import.meta.url), "../../src");
-
-function collectTsFiles(dir: string): string[] {
-  const out: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...collectTsFiles(full));
-    else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(full);
-  }
-  return out;
-}
-
-// Drop comments so prose about the design ("no fetch/got/axios") never counts as a capability.
-// Inline comments are only stripped after whitespace, so "https://…" inside a string survives.
-function stripComments(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .split("\n")
-    .filter((line) => !line.trim().startsWith("//"))
-    .map((line) => line.replace(/\s\/\/\s.*$/, ""))
-    .join("\n");
-}
 
 const NETWORK_MODULES =
   "(?:node:)?(?:http|https|http2|net|tls|dgram|dns)|undici|axios|got|node-fetch|cross-fetch|superagent|ws|@aws-sdk\\/[\\w-]+";
