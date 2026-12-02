@@ -134,7 +134,7 @@ one wrapper (`guardedTool` in `server.ts`), so no authenticated surface can skip
    - **Disclosure gate** — before any response leaves, it is validated against the tool's strict
      schema (`src/policy/disclosure.ts`; errors against the safe error envelope). An undeclared
      field anywhere in the payload withholds the whole response and returns `INTERNAL_ERROR`.
-     The surface denylist (step 3) decides who may call a tool; this decides what it may return.
+     The surface denylist (step 5) decides who may call a tool; this decides what it may return.
 8. **Audit** — every meaningful step (auth outcome, scope decision, forecast request, intent
    created/revoked/expired) is appended to the ledger, with the buyer identifier pseudonymized
    first.

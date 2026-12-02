@@ -66,6 +66,9 @@ Every call flows through the same pipeline before any domain logic runs:
   [Schema]      Every string input bounded to its format (token, client_request_id, family_id, period, intent_id)
        │
        ▼
+  [Idempotency] client_request_id present (required by default) → else INVALID_REQUEST
+       │
+       ▼
   [Auth]        RS256 token validation → identity confirmed or AUTH_FAILED
        │
        ▼

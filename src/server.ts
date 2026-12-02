@@ -74,7 +74,7 @@ const CLIENT_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const TOKEN_INPUT = z.string().max(MAX_TOKEN_LENGTH).optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub.");
 const CLIENT_REQUEST_ID_INPUT = z.string().regex(CLIENT_REQUEST_ID_RE).optional().describe("Idempotency key for replay detection (1-128 of A-Z a-z 0-9 . _ : -) — required on every call unless the operator opted out; fresh value per call");
 const FAMILY_ID_INPUT = z.string().regex(FAMILY_ID_RE).describe("Product family ID from discover_products");
-const PERIOD_INPUT = z.string().regex(PERIOD_RE).describe("Target period: YYYY-MM or Qn-YYYY (e.g. 2026-10, Q4-2026)");
+const PERIOD_INPUT = z.string().regex(PERIOD_RE).describe("Target period: YYYY-MM, Qn-YYYY or YYYY-Qn (e.g. 2026-10, Q4-2026); every spelling of a period gets the same answer");
 const INTENT_ID_INPUT = z.uuid().describe("The intent_id returned by create_intent");
 
 interface ServerDeps {
