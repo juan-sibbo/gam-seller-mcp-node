@@ -258,8 +258,9 @@ function buildServer(deps: ServerDeps): McpServer {
   }
 
   // Register an AUTHENTICATED tool behind the uniform security prologue —
-  // replay (SEC-GATE-3) → token auth (Bloque A) → policy (default-deny) → optional per-surface
-  // rate limit → family entitlement (tools taking a family_id) — before the domain handler runs.
+  // idempotency-key presence → token auth (Bloque A) → replay (SEC-GATE-3, scoped to the buyer) →
+  // policy (default-deny) → optional per-surface rate limit → family entitlement (tools taking a
+  // family_id) — before the domain handler runs.
   // This makes the gate STRUCTURAL: an authenticated surface cannot be registered WITHOUT it
   // (there is no raw server.tool path for authed tools), so the README's "adding a new tool cannot
   // bypass this" holds by construction, not convention (#67 / C-02). The rate limiter stays
@@ -284,21 +285,11 @@ function buildServer(deps: ServerDeps): McpServer {
       const { token, client_request_id } = args as { token?: string; client_request_id?: string };
 
       // SEC-GATE-3 fail-closed posture (#82): when required, an authenticated request MUST carry a
-      // client_request_id — otherwise omitting it would silently bypass replay detection below.
+      // client_request_id — otherwise omitting it would silently bypass replay detection after auth.
       // Generic INVALID_REQUEST (no disclosure of the reason, soap-fault-redaction §2).
       if (requireIdempotencyKey && client_request_id === undefined) {
         recordOutcome(guard.metricTool, ToolOutcome.INVALID_REQUEST);
         return invalidRequestResult(request_id);
-      }
-
-      // Replay first (SEC-GATE-3) — before auth, so a replay never reaches token validation.
-      if (client_request_id !== undefined) {
-        if (replayGuard.isReplay(client_request_id)) {
-          metricsRegistry?.increment("mcp_replay_rejected_total", { tool: guard.metricTool });
-          recordOutcome(guard.metricTool, ToolOutcome.REPLAY_REJECTED);
-          return replayResult(request_id);
-        }
-        replayGuard.record(client_request_id);
       }
 
       // Identity from token.sub, never input (Bloque A: no impersonation surface).
@@ -309,6 +300,13 @@ function buildServer(deps: ServerDeps): McpServer {
         return authFailedResult(request_id);
       }
       const { buyer_id } = auth;
+
+      // Replay (SEC-GATE-3) after auth, so a caller can only ever consume its own buyer's slots.
+      if (client_request_id !== undefined && !replayGuard.claim(buyer_id, client_request_id)) {
+        metricsRegistry?.increment("mcp_replay_rejected_total", { tool: guard.metricTool });
+        recordOutcome(guard.metricTool, ToolOutcome.REPLAY_REJECTED);
+        return replayResult(request_id);
+      }
 
       // Policy (default-deny) — the allowlist gate.
       if (!resolveScope(buyer_id, guard.surface, request_id)) {
@@ -498,7 +496,7 @@ function buildServer(deps: ServerDeps): McpServer {
   // AUTHENTICATED buyer expresses firm intent over a product at its CURRENT firm price,
   // with a TTL. NOT a GAM order nor a real inventory hold (SOFT_LOCK_* deferred to Tier 2)
   // — it is the A′-compatible handoff artifact the classic rails pick up. Zero GAM.
-  // Order mirrors the read tools: replay → token auth → policy → family entitlement → firm-price fail-closed → emit.
+  // Order mirrors the read tools: token auth → replay → policy → rate limit → family entitlement → firm-price fail-closed → emit.
   // Anti-abuse — create_intent is the only write surface, so it throttles per buyer via its
   // own limiter (intentRateLimiter, N=1/T=30s), passed to the guard below.
   guardedTool<{ family_id: string; period: string; price_ref: number; token?: string; client_request_id?: string }>(
@@ -585,7 +583,7 @@ function buildServer(deps: ServerDeps): McpServer {
 
   // Revoke one of your OWN active intents (v0.6+ intent lifecycle). Within the already-ratified
   // INTENT surface (write/read-your-own) — revoking is affecting your own state, never another
-  // buyer's. Order: replay → token auth → policy → rate-limit → buyer-scoped revoke → INTENT_REVOKED.
+  // buyer's. Order: token auth → replay → policy → rate-limit → buyer-scoped revoke → INTENT_REVOKED.
   // A revoke that matches nothing (unknown id, another buyer's intent, already terminal, or
   // lapsed) returns the same generic INVALID_REQUEST — the buyer cannot probe others' intents.
   // Anti-abuse (C-13): a revokeIntentRateLimiter IS passed so the rate-limit stage covers EVERY

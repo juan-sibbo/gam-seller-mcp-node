@@ -1,17 +1,12 @@
 // Request-level replay guard — SEC-GATE-3 (replay/dedupe validation).
-// Prevents replaying the same request_id within a dedupe window.
+// Prevents a buyer from replaying the same client_request_id within a dedupe window.
 // Combined with jti denylist (S2), covers both token-level and request-level replay.
 //
-// Each accepted request_id is tracked with its expiry. If the same request_id arrives
-// again within the window → DENY (replay attack). After expiry, the slot is pruned.
-
-interface ReplayEntry {
-  request_id: string;
-  expiresAt: number; // unix ms
-}
+// Slots are scoped to the authenticated buyer: the key is (buyer_id, client_request_id), so a
+// caller can only ever consume its own ids. After expiry, the slot is pruned.
 
 export class ReplayGuard {
-  private readonly seen: Map<string, number>; // request_id → expiresAt
+  private readonly seen: Map<string, number>; // slotKey(buyer_id, client_request_id) → expiresAt (unix ms)
   private readonly windowMs: number;
 
   // Default window: 15 min — aligns with domain-2 SLO and token TTL.
@@ -21,29 +16,25 @@ export class ReplayGuard {
     this.windowMs = windowMs;
   }
 
-  // Returns true if this request_id is a known replay within the window.
-  isReplay(request_id: string): boolean {
-    const exp = this.seen.get(request_id);
-    if (exp === undefined) return false;
-    if (Date.now() >= exp) {
-      this.seen.delete(request_id);
-      return false;
-    }
+  // Claims the slot for this buyer's client_request_id: true on first use within the window
+  // (now recorded), false on a replay. Check and record happen in one call so no caller can
+  // act between them.
+  claim(buyer_id: string, client_request_id: string): boolean {
+    const key = slotKey(buyer_id, client_request_id);
+    const now = Date.now();
+    const exp = this.seen.get(key);
+    if (exp !== undefined && now < exp) return false;
+    this.seen.set(key, now + this.windowMs);
     return true;
-  }
-
-  // Record a new request_id as seen. Must be called after isReplay returns false.
-  record(request_id: string): void {
-    this.seen.set(request_id, Date.now() + this.windowMs);
   }
 
   // Prune expired entries.
   prune(): number {
     const now = Date.now();
     let removed = 0;
-    for (const [id, exp] of this.seen) {
+    for (const [key, exp] of this.seen) {
       if (now >= exp) {
-        this.seen.delete(id);
+        this.seen.delete(key);
         removed++;
       }
     }
@@ -57,4 +48,10 @@ export class ReplayGuard {
   getWindowMs(): number {
     return this.windowMs;
   }
+}
+
+// JSON-encoded so no (buyer_id, client_request_id) pair can collide with another across the
+// field boundary.
+function slotKey(buyer_id: string, client_request_id: string): string {
+  return JSON.stringify([buyer_id, client_request_id]);
 }

@@ -257,15 +257,15 @@ describe("SEC-GATE-3 subset — envelope + replay + SSRF (buyer params never bec
   describe("Pilar 2 — replay guard (cross-reference S3)", () => {
     it("same request_id within window is detected as replay", () => {
       const guard = new ReplayGuard(15 * 60 * 1000);
-      guard.record("req-replay-001");
-      expect(guard.isReplay("req-replay-001")).toBe(true);
+      expect(guard.claim("buyer-1", "req-replay-001")).toBe(true);
+      expect(guard.claim("buyer-1", "req-replay-001")).toBe(false);
     });
 
     it("replay detection is consistent across multiple attempts", () => {
       const guard = new ReplayGuard(15 * 60 * 1000);
-      guard.record("req-fixed");
+      guard.claim("buyer-1", "req-fixed");
       for (let i = 0; i < 5; i++) {
-        expect(guard.isReplay("req-fixed")).toBe(true);
+        expect(guard.claim("buyer-1", "req-fixed")).toBe(false);
       }
     });
   });
