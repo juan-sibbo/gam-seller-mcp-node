@@ -877,6 +877,9 @@ async function main() {
   setInterval(() => sweepExpiredIntents(intentStore, ledger), INTENT_SWEEP_INTERVAL_MS).unref();
 
   const deps: ServerDeps = { store, issuer, validator, wellKnown, catalog, pricingStore, rateLimiter, forecastEngine, forecastRateLimiter, availabilityRateLimiter, ledger, replayGuard, intentStore, intentRateLimiter, revokeIntentRateLimiter, metricsRegistry, handoffSink };
+  // Built before either transport serves: over HTTP a server is built per session, so a tool
+  // registration error would otherwise surface only at initialize while /health says ok.
+  const server = buildServer(deps);
 
   // Fase A: --http serves StreamableHTTP on 127.0.0.1 (external bind = infra act, #8/#10).
   // Default remains stdio for MCP-host usage.
@@ -906,7 +909,6 @@ async function main() {
     return;
   }
 
-  const server = buildServer(deps);
   const transport = new StdioServerTransport();
 
   await server.connect(transport);
