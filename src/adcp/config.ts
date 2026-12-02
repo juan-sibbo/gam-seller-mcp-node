@@ -34,12 +34,24 @@ const agentUrl = z.string().superRefine((value, ctx) => {
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const bareHostname = z.string().regex(HOSTNAME_PATTERN, "must be a bare lowercase hostname (no scheme, port, or path)");
 
+const identifierSchema = z
+  .strictObject({ type: z.enum(IDENTIFIER_TYPES), value: z.string().min(1) })
+  .superRefine((identifier, ctx) => {
+    if (identifier.type === "domain" && !HOSTNAME_PATTERN.test(identifier.value)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["value"],
+        message: "domain identifiers must be a bare lowercase hostname (no scheme, port, or path)",
+      });
+    }
+  });
+
 const propertySchema = z.strictObject({
   property_id: adcpId,
   property_type: z.enum(PROPERTY_TYPES),
   name: z.string().min(1),
   identifiers: z
-    .array(z.strictObject({ type: z.enum(IDENTIFIER_TYPES), value: z.string().min(1) }))
+    .array(identifierSchema)
     .min(1, "needs at least one identifier"),
   tags: z
     .array(adcpId)

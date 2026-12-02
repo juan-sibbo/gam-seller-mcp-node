@@ -71,6 +71,15 @@ describe("adcp.json validation", () => {
     ["a publisher_domain with a port", { ...TEST_ADCP_CONFIG, publisher_domain: "example.com:8443" }, /publisher_domain: must be a bare lowercase hostname/],
     ["a publisher_domain with a path", { ...TEST_ADCP_CONFIG, publisher_domain: "example.com/news" }, /publisher_domain: must be a bare lowercase hostname/],
     ["an uppercase publisher_domain", { ...TEST_ADCP_CONFIG, publisher_domain: "Example.com" }, /publisher_domain: must be a bare lowercase hostname/],
+    ...[
+      ["a scheme", "https://example.com"],
+      ["a path", "example.com/news"],
+      ["uppercase", "Example.com"],
+    ].map(([label, value]): [string, unknown, RegExp] => [
+      `a domain identifier with ${label}`,
+      { ...TEST_ADCP_CONFIG, properties: [{ ...webProperty, identifiers: [{ type: "domain", value }] }] },
+      /properties\.0\.identifiers\.0\.value: domain identifiers must be a bare lowercase hostname/,
+    ]),
     ["no properties", { ...TEST_ADCP_CONFIG, properties: [] }, /properties: needs at least one property/],
     [
       "a duplicate property_id",
