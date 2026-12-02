@@ -145,8 +145,8 @@ signed, cacheable document — cheap to verify, cheap to serve repeatedly.
 
 Every audit entry is pseudonymized before it is hashed into the chain, so the chain never carries
 a raw buyer identifier (attribution fields sit outside the hash input by design — see
-[ADR-4](adr/ADR-4.md)). Chain integrity is verified on startup, and a corrupt or tampered ledger
-stops the node (fail-closed). The head hash is anchored on a periodic cycle to an append-only
+[ADR-4](adr/ADR-4.md)). Chain integrity is verified on startup, and a corrupt ledger, or one
+edited without recomputing the chain, stops the node (fail-closed). The head hash is anchored on a periodic cycle to an append-only
 sink: a local file by default, or — when the operator opts in via `MCP_ANCHOR_SINK` — an RFC 3161
 timestamp authority, an S3 Object Lock bucket, or a custom sink module. Only the head hash / anchor
 record leaves the process, and only from that background cycle.
@@ -155,6 +155,34 @@ Retention rotates old entries into an archived, still-anchored segment and event
 content while preserving the head hash, so old traffic can be proven to have existed without
 keeping the raw payload forever. The same cycle crypto-shreds the pseudonym keys of buyers inactive
 beyond the retention horizon.
+
+
+### What the ledger proves, and what it does not
+
+The ledger is evidence of integrity against **faults and casual edits**. It is not evidence
+against **the node's operator**, who controls the data directory, the local anchor file and the
+signing keys. Use it as the publisher's internal record. Do not present it to a buyer, an auditor
+or a counterparty in a dispute as proof that the operator did not alter it.
+
+Detected on startup:
+
+- A corrupted file, or an entry edited without recomputing the chain.
+- A rewrite of the history below the anchor, when the anchor file was left alone.
+- A ledger deleted while its anchor remains.
+
+Not detected, with write access to the data directory (an external audit reproduced each case):
+
+- History rewritten together with the local anchor.
+- Entries after the last anchor altered or deleted.
+- `buyer_id` and `request_id` changed: they sit outside the hash by design ([ADR-4](adr/ADR-4.md)).
+- The ledger and its anchor deleted together.
+
+The external anchor sinks (`MCP_ANCHOR_SINK=tsa|s3`) keep a record outside the operator's
+reach, but the node does not read it back on startup, so comparing against it is an offline,
+manual check. Reading it back at boot is tracked in [#85](https://github.com/juan-sibbo/gam-seller-mcp-node/issues/85).
+
+Not every refusal is recorded either: authentication, scope and intent outcomes are, but
+replay, rate-limit and price-mismatch refusals are counted only in metrics.
 
 ## Configuration
 

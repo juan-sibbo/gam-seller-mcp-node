@@ -17,9 +17,11 @@ engine (e.g. an open-source sales agent) operated **under this governance layer*
 | **G4** | **No raw ad-server exposure.** No GAM IDs, objects, admin surfaces, SOAP faults, or credential internals ever cross the boundary. | Protects the publisher's ad-server topology and commercial data from an external agent. | `gam_ids`, `gam_objects`, `gam_admin`, `soap_faults`, `credential_internals` denied. |
 | **G5** | **Closed allowlist, Default-Deny.** The set of authorized surfaces is frozen; anything not explicitly allowed is denied. Adding a surface requires a **signed governance amendment** (and updating the conformance suite). | An identifiable, auditable, bounded surface — exactly what a procurement/liability regime needs from a third party. | `AllowedSurface` ∩ `DeniedSurface` = ∅; the allowed set is frozen in `tests/governance-contract.test.ts`. |
 
-**Auditability underpins all of the above:** every allow/deny decision is appended to a
-hash-chained, buyer-pseudonymized ledger whose integrity is verified on startup — so the record
-of *what was offered, committed, and refused* survives inspection.
+**Auditability underpins all of the above:** authentication, scope and intent decisions are
+appended to a hash-chained, buyer-pseudonymized ledger whose integrity is verified on startup, so
+the publisher keeps an internal record of *what was offered, committed, and refused* that faults
+and casual edits cannot silently alter. It is not proof against the node's operator; see
+[What the ledger proves](ARCHITECTURE.md#what-the-ledger-proves-and-what-it-does-not).
 
 ## What this is NOT
 - It is **not** a consent-propagation framework. No deployed standard for agent-to-agent consent
