@@ -639,22 +639,45 @@ function sweepExpiredIntents(intentStore: IntentStore, ledger: AuditLedger, now:
   }
 }
 
+const FORCE_INTENT_RECONCILE_ENV = "MCP_FORCE_INTENT_RECONCILE";
+// Revoking every active intent at boot usually means the config is wrong (a typo in a catalog.json
+// buyer key), not that every grant was withdrawn. One intent is too few to tell the two apart.
+const MIN_INTENTS_TO_HOLD_A_FULL_REVOCATION = 2;
+
 // An active intent may only stand on a family its buyer is granted now. Run at boot, it revokes
 // intents made before family entitlement was enforced, or left behind when catalog.json removes a
 // grant. The handoff sink is not told, so the ids go to stderr for the operator to retract.
 // Ids are printed and audited before the store changes: a crash part way leaves the intents in
 // place to be revoked again on the next boot (a duplicate record, never a missing one).
-function revokeUnentitledIntents(intentStore: IntentStore, catalog: CatalogStore, ledger: AuditLedger): Intent[] {
+function revokeUnentitledIntents(
+  intentStore: IntentStore,
+  catalog: CatalogStore,
+  ledger: AuditLedger,
+  env: NodeJS.ProcessEnv = process.env,
+  demo: boolean = isDemoMode()
+): Intent[] {
+  if (demo) {
+    process.stderr.write("[intent] Demo config: skipping the boot revocation of intents on ungranted families.\n");
+    return [];
+  }
   const granted = (intent: Intent) => catalog.discover(intent.buyer_id).some((f) => f.family_id === intent.family_id);
-  const revoked = intentStore
-    .activeAt()
-    .filter((intent) => !granted(intent))
-    .map((intent): Intent => ({ ...intent, status: "revoked" }));
+  const active = intentStore.activeAt();
+  const revoked = active.filter((intent) => !granted(intent)).map((intent): Intent => ({ ...intent, status: "revoked" }));
   if (revoked.length === 0) return revoked;
+  const ids = revoked.map((i) => i.intent_id).join(", ");
+  const revokesAll = revoked.length === active.length && active.length >= MIN_INTENTS_TO_HOLD_A_FULL_REVOCATION;
+  if (revokesAll && env[FORCE_INTENT_RECONCILE_ENV] !== "1") {
+    process.stderr.write(
+      `[intent] WARNING: refusing to revoke all ${active.length} active intents at boot. None stands on a ` +
+        `family its buyer is granted, which usually means a wrong catalog.json buyer key or MCP_CONFIG_DIR. ` +
+        `Fix the config and restart, or set ${FORCE_INTENT_RECONCILE_ENV}=1 to revoke them: ${ids}\n`
+    );
+    return [];
+  }
   process.stderr.write(
     `[intent] Revoking ${revoked.length} active intent(s) on families their buyer is not granted. ` +
       `Retract them from the handoff destination (also in the ledger as intent_revoked, reason ` +
-      `family_not_entitled): ${revoked.map((i) => i.intent_id).join(", ")}\n`
+      `family_not_entitled): ${ids}\n`
   );
   for (const intent of revoked) {
     ledger.append(
