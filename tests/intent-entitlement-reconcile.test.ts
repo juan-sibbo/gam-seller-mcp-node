@@ -1,22 +1,24 @@
 import { describe, it, expect, vi } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { chmodSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { IntentStore } from "../src/intent/store.js";
 import { revokeUnentitledIntents } from "../src/server.js";
 import { createMemoryIntentStore } from "../src/intent/store.js";
 import { CatalogStore, TEST_CATALOG_CONFIG } from "../src/catalog/store.js";
-import { createMemoryLedger } from "../src/audit/ledger.js";
+import { AuditLedger, createMemoryLedger } from "../src/audit/ledger.js";
+import { PseudonymService } from "../src/audit/pseudonym.js";
 import { EventClass } from "../src/audit/event.js";
 
 // test-buyer-001 is granted display-ros and video-pre-roll in TEST_CATALOG_CONFIG, not branded-content.
 const BUYER = "test-buyer-001";
+const GHOST = "ghost-buyer";
 const catalog = new CatalogStore(TEST_CATALOG_CONFIG);
 
-function intentOn(store: IntentStore, family_id: string, now?: Date) {
+function intentOn(store: IntentStore, family_id: string, now?: Date, buyer_id: string = BUYER) {
   return store.create({
     now,
-    buyer_id: BUYER,
+    buyer_id,
     family_id,
     period: "Q4-2026",
     firm_price: 4.5,
@@ -135,30 +137,63 @@ describe("boot reconciliation safety valve", () => {
     expect(printed).toMatch(/demo/i);
   });
 
-  it("refuses to revoke every active intent, and names them", () => {
-    const store = createMemoryIntentStore();
-    const ledger = createMemoryLedger();
-    const ids = [intentOn(store, "branded-content"), intentOn(store, "branded-content")].map((i) => i.intent_id);
-
-    const { result, printed } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, {}, false));
-
-    expect(result).toEqual([]);
-    expect(store.byBuyer(BUYER).map((i) => i.intent_id).sort()).toEqual([...ids].sort());
-    expect(revokedEvents(ledger)).toEqual([]);
-    expect(printed).toContain("MCP_FORCE_INTENT_RECONCILE=1");
-    for (const id of ids) expect(printed).toContain(id);
-  });
-
-  it("revokes every active intent when MCP_FORCE_INTENT_RECONCILE=1", () => {
+  it("revokes a withdrawn grant even when it covers every active intent", () => {
     const store = createMemoryIntentStore();
     const ledger = createMemoryLedger();
     intentOn(store, "branded-content");
     intentOn(store, "branded-content");
 
-    const { result } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, { MCP_FORCE_INTENT_RECONCILE: "1" }, false));
+    const { result } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, {}, false));
 
     expect(result).toHaveLength(2);
     expect(store.byBuyer(BUYER)).toEqual([]);
     expect(revokedEvents(ledger)).toHaveLength(2);
+  });
+
+  it("holds the intents of a buyer missing from catalog.json, names them, and revokes the rest", () => {
+    const store = createMemoryIntentStore();
+    const ledger = createMemoryLedger();
+    const held = intentOn(store, "display-ros", undefined, GHOST);
+    const stray = intentOn(store, "branded-content");
+
+    const { result, printed } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, {}, false));
+
+    expect(result.map((i) => i.intent_id)).toEqual([stray.intent_id]);
+    expect(store.byBuyer(GHOST).map((i) => i.intent_id)).toEqual([held.intent_id]);
+    expect(printed).toContain("MCP_FORCE_INTENT_RECONCILE=1");
+    expect(printed).toContain(held.intent_id);
+  });
+
+  for (const value of ["1", "true", "YES"]) {
+    it(`revokes the intents of a missing buyer when MCP_FORCE_INTENT_RECONCILE=${value}`, () => {
+      const store = createMemoryIntentStore();
+      const ledger = createMemoryLedger();
+      intentOn(store, "display-ros", undefined, GHOST);
+
+      const { result } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, { MCP_FORCE_INTENT_RECONCILE: value }, false));
+
+      expect(result).toHaveLength(1);
+      expect(store.byBuyer(GHOST)).toEqual([]);
+    });
+  }
+
+  it("keeps the intents stored when the ledger cannot persist the revocations", () => {
+    const dir = mkdtempSync(join(tmpdir(), "reconcile-ro-"));
+    try {
+      const ledger = new AuditLedger(join(dir, "ledger.json"), new PseudonymService(join(dir, "pk.json")));
+      ledger.append(EventClass.TOKEN_ISSUANCE, { jti: "j1" });
+      chmodSync(dir, 0o500);
+      const store = createMemoryIntentStore();
+      const stray = intentOn(store, "branded-content");
+
+      const { result } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, {}, false));
+
+      expect(ledger.isPersistenceHealthy()).toBe(false);
+      expect(result).toEqual([]);
+      expect(store.byBuyer(BUYER).map((i) => i.intent_id)).toEqual([stray.intent_id]);
+    } finally {
+      chmodSync(dir, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

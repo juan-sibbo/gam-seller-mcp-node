@@ -310,10 +310,11 @@ Two deliberate properties:
   `mcp_intent_handoff_total` metric.
 
 At boot the node revokes each active intent whose buyer is no longer granted its family, and prints
-the ids to stderr so you can retract them from the handoff destination. It skips this on the demo
-config, and when it would revoke every active intent (two or more) it refuses unless you set
-`MCP_FORCE_INTENT_RECONCILE=1`, because that usually means a typo in a `catalog.json` buyer key or a
-wrong `MCP_CONFIG_DIR`.
+the ids to stderr so you can retract them from the handoff destination. It skips this when the
+catalog is the bundled demo one. It holds the intents of a buyer that is missing from `catalog.json`,
+because that usually means a typo in a buyer key: fix the key, or set `MCP_FORCE_INTENT_RECONCILE=1`
+when removing the buyer was intended. If the ledger cannot persist the revocations, the intents stay
+stored until a later boot.
 
 ## Pilot road-readiness checklist
 
