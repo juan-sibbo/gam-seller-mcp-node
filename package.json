@@ -42,7 +42,8 @@
   "bin": {
     "gam-seller-mcp-node": "dist/server.js",
     "gam-seller-dsr": "dist/dsr/cli.js",
-    "gam-seller-admin": "dist/admin/cli.js"
+    "gam-seller-admin": "dist/admin/cli.js",
+    "gam-seller-adagents": "dist/adcp/cli.js"
   },
   "main": "dist/server.js",
   "types": "dist/server.d.ts",
@@ -65,7 +66,8 @@
     "start:http": "node dist/server.js --http",
     "demo": "tsx demo/run-demo.ts",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "fetch:adcp-schemas": "node scripts/fetch-adcp-schemas.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.30.0",
@@ -82,6 +84,8 @@
   },
   "devDependencies": {
     "@types/node": "^26.1.1",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "tsx": "^4.23.12",
     "typescript": "^5.4.0",
     "vitest": "^4.1.10"

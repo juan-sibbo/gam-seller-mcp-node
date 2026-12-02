@@ -27,3 +27,4 @@ deploy/.env
 # Operator-specific config (network code, forecast seeds): mounted at runtime, never baked in
 config/gam.json
 config/forecast.json
+config/adcp.json

@@ -5,6 +5,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { WellKnownService } from "./discovery/well-known.js";
 import { WELL_KNOWN_PATH, WELL_KNOWN_CACHE_TTL_SECONDS } from "./discovery/well-known.js";
+import { ADAGENTS_PATH, type AuthoritativeAdagents } from "./adcp/adagents.js";
 import type { MetricsRegistry } from "./metrics/registry.js";
 import type { HealthReport } from "./health.js";
 
@@ -13,6 +14,8 @@ import type { HealthReport } from "./health.js";
 //   GET  /.well-known/seller-mcp-capabilities  — the E-12 trust anchor at its CANONICAL
 //        route (e12-signoff §5 RATIFIED). Public by design; Cache-Control aligned with
 //        the ratified buyer-side TTL (§6, ≤15 min).
+//   GET  /.well-known/adagents.json — AdCP authoritative adagents.json, only when the operator
+//        provides adcp.json (the publisher's own adagents.json points here).
 //   POST/GET/DELETE /mcp — StreamableHTTP MCP endpoint (session-per-buyer-agent).
 // Anything else → 404 with an empty body (no surface disclosure).
 //
@@ -66,6 +69,9 @@ interface HttpDeps {
   // Optional health snapshot provider for GET /health. When absent, /health still answers
   // with a basic liveness ("ok" + version unknown) — the process is up if it can reply.
   getHealth?: () => HealthReport;
+  // Optional AdCP authoritative adagents.json, built at boot from the operator's adcp.json.
+  // When absent, the route does not exist (404), same opt-in-by-omission as /metrics.
+  adagents?: AuthoritativeAdagents;
 }
 
 // Thrown by readJsonBody when the stream crosses MAX_REQUEST_BODY_BYTES. Distinguished from a
@@ -108,6 +114,20 @@ export async function startHttpServer(deps: HttpDeps, opts: HttpOptions): Promis
           "Cache-Control": `public, max-age=${WELL_KNOWN_CACHE_TTL_SECONDS}`,
         });
         res.end(signedDoc);
+        return;
+      }
+
+      // Public discovery metadata with the same no-audit rationale as the trust anchor above.
+      if (url.pathname === ADAGENTS_PATH && req.method === "GET") {
+        if (!deps.adagents) {
+          res.writeHead(404).end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Cache-Control": `public, max-age=${WELL_KNOWN_CACHE_TTL_SECONDS}`,
+        });
+        res.end(JSON.stringify(deps.adagents));
         return;
       }
 

@@ -35,6 +35,8 @@ import { loadForecastSourceFromFile, SeededForecastSource } from "./forecast/see
 import { ForecastUnavailableError, GAM_REFRESH_INTERVAL_MS, loadGamForecastSourceFromFile, type GamForecastSource } from "./forecast/gam-source.js";
 import type { ForecastSource } from "./forecast/source.js";
 import { loadDisclosurePolicyFromFile } from "./forecast/disclosure-policy.js";
+import { loadAdcpConfigFromFile } from "./adcp/config.js";
+import { buildAuthoritativeAdagents } from "./adcp/adagents.js";
 import { loadDeploymentConfigFromFile } from "./config/deployment.js";
 import { isDemoMode, demoFallbackFiles, assertOperatorConfigWhenRequired, requiresIdempotencyKey } from "./config/resolve.js";
 import { AuditLedger, DEV_LEDGER_PATH } from "./audit/ledger.js";
@@ -818,11 +820,20 @@ async function main() {
   // Default remains stdio for MCP-host usage.
   if (process.argv.includes("--http")) {
     const opts = httpOptionsFromEnv();
+    const adcp = loadAdcpConfigFromFile();
+    if (adcp) {
+      process.stderr.write(
+        `[adcp] Serving adagents.json at /.well-known/adagents.json from adcp.json (property_ids: ` +
+          `${adcp.config.properties.map((p) => p.property_id).join(", ")}); the publisher's own ` +
+          `adagents.json must point here.\n`
+      );
+    }
     await startHttpServer(
       {
         makeServer: () => buildServer(deps),
         wellKnown,
         metricsRegistry,
+        adagents: adcp ? buildAuthoritativeAdagents(adcp.config, adcp.updatedAt) : undefined,
         // Health aggregates the durability flag of every file-backed store (v0.6 E1,
         // extended to all stores per #51): /health is "degraded" if ANY store's last disk
         // write failed. Per-store detail is on stderr (ERROR), not in the public payload.
