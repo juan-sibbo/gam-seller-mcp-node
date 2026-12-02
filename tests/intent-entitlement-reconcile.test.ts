@@ -107,3 +107,58 @@ describe("boot reconciliation audits before it mutates", () => {
     }
   });
 });
+
+describe("boot reconciliation safety valve", () => {
+  const revokedEvents = (ledger: ReturnType<typeof createMemoryLedger>) =>
+    ledger.allEntries().filter((e) => e.event_class === EventClass.INTENT_REVOKED);
+
+  function withStderr<T>(fn: () => T): { result: T; printed: string } {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const result = fn();
+      return { result, printed: stderr.mock.calls.map(([chunk]) => String(chunk)).join("") };
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+
+  it("skips reconciliation in demo mode and says so", () => {
+    const store = createMemoryIntentStore();
+    const ledger = createMemoryLedger();
+    const stray = intentOn(store, "branded-content");
+
+    const { result, printed } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, {}, true));
+
+    expect(result).toEqual([]);
+    expect(store.byBuyer(BUYER).map((i) => i.intent_id)).toEqual([stray.intent_id]);
+    expect(revokedEvents(ledger)).toEqual([]);
+    expect(printed).toMatch(/demo/i);
+  });
+
+  it("refuses to revoke every active intent, and names them", () => {
+    const store = createMemoryIntentStore();
+    const ledger = createMemoryLedger();
+    const ids = [intentOn(store, "branded-content"), intentOn(store, "branded-content")].map((i) => i.intent_id);
+
+    const { result, printed } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, {}, false));
+
+    expect(result).toEqual([]);
+    expect(store.byBuyer(BUYER).map((i) => i.intent_id).sort()).toEqual([...ids].sort());
+    expect(revokedEvents(ledger)).toEqual([]);
+    expect(printed).toContain("MCP_FORCE_INTENT_RECONCILE=1");
+    for (const id of ids) expect(printed).toContain(id);
+  });
+
+  it("revokes every active intent when MCP_FORCE_INTENT_RECONCILE=1", () => {
+    const store = createMemoryIntentStore();
+    const ledger = createMemoryLedger();
+    intentOn(store, "branded-content");
+    intentOn(store, "branded-content");
+
+    const { result } = withStderr(() => revokeUnentitledIntents(store, catalog, ledger, { MCP_FORCE_INTENT_RECONCILE: "1" }, false));
+
+    expect(result).toHaveLength(2);
+    expect(store.byBuyer(BUYER)).toEqual([]);
+    expect(revokedEvents(ledger)).toHaveLength(2);
+  });
+});
