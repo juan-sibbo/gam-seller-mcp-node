@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -74,6 +74,35 @@ describe("boot reconciliation edge cases", () => {
 
       expect(new IntentStore(undefined, path).byBuyer(BUYER)).toEqual([]);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("boot reconciliation audits before it mutates", () => {
+  it("leaves every intent stored and prints the ids when an audit append fails part way", () => {
+    const dir = mkdtempSync(join(tmpdir(), "intent-reconcile-"));
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const path = join(dir, "intents.json");
+      const seed = new IntentStore(undefined, path);
+      const ids = [intentOn(seed, "branded-content"), intentOn(seed, "branded-content"), intentOn(seed, "display-ros")].map((i) => i.intent_id);
+      const ledger = createMemoryLedger();
+      const append = ledger.append.bind(ledger);
+      let revocations = 0;
+      ledger.append = (event_class, ...rest) => {
+        if (event_class === EventClass.INTENT_REVOKED && ++revocations === 2) throw new Error("ledger write failed");
+        return append(event_class, ...rest);
+      };
+
+      expect(() => revokeUnentitledIntents(new IntentStore(undefined, path), catalog, ledger)).toThrow("ledger write failed");
+
+      expect(new IntentStore(undefined, path).byBuyer(BUYER).map((i) => i.intent_id).sort()).toEqual([...ids].sort());
+      const printed = stderr.mock.calls.map(([chunk]) => String(chunk)).join("");
+      expect(printed).toContain(ids[0]);
+      expect(printed).toContain(ids[1]);
+    } finally {
+      stderr.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
   });
