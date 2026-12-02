@@ -1,4 +1,8 @@
 import { describe, it, expect } from "vitest";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { IntentStore } from "../src/intent/store.js";
 import { revokeUnentitledIntents } from "../src/server.js";
 import { createMemoryIntentStore } from "../src/intent/store.js";
 import { CatalogStore, TEST_CATALOG_CONFIG } from "../src/catalog/store.js";
@@ -9,8 +13,9 @@ import { EventClass } from "../src/audit/event.js";
 const BUYER = "test-buyer-001";
 const catalog = new CatalogStore(TEST_CATALOG_CONFIG);
 
-function intentOn(store: ReturnType<typeof createMemoryIntentStore>, family_id: string) {
+function intentOn(store: IntentStore, family_id: string, now?: Date) {
   return store.create({
+    now,
     buyer_id: BUYER,
     family_id,
     period: "Q4-2026",
@@ -46,5 +51,30 @@ describe("boot reconciliation: active intents only on granted families", () => {
     expect(second).toEqual([]);
     expect(store.byBuyer(BUYER).map((i) => i.intent_id)).toEqual([kept.intent_id]);
     expect(ledger.allEntries().filter((e) => e.event_class === EventClass.INTENT_REVOKED)).toHaveLength(1);
+  });
+});
+
+describe("boot reconciliation edge cases", () => {
+  it("leaves a lapsed intent on an ungranted family to the expiry sweep", () => {
+    const store = createMemoryIntentStore();
+    const ledger = createMemoryLedger();
+    intentOn(store, "branded-content", new Date("2026-01-01T00:00:00Z"));
+
+    expect(revokeUnentitledIntents(store, catalog, ledger)).toEqual([]);
+    expect(store.sweepExpired().map((i) => i.status)).toEqual(["expired"]);
+  });
+
+  it("persists the revocation, so a reloaded store no longer holds the intent", () => {
+    const dir = mkdtempSync(join(tmpdir(), "intent-reconcile-"));
+    try {
+      const path = join(dir, "intents.json");
+      intentOn(new IntentStore(undefined, path), "branded-content");
+
+      revokeUnentitledIntents(new IntentStore(undefined, path), catalog, createMemoryLedger());
+
+      expect(new IntentStore(undefined, path).byBuyer(BUYER)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

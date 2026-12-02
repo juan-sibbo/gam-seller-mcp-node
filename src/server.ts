@@ -652,7 +652,8 @@ function revokeUnentitledIntents(intentStore: IntentStore, catalog: CatalogStore
   if (revoked.length > 0) {
     process.stderr.write(
       `[intent] Revoked ${revoked.length} active intent(s) on families their buyer is not granted. ` +
-        `Retract them from the handoff destination: ${revoked.map((i) => i.intent_id).join(", ")}\n`
+        `Retract them from the handoff destination (also in the ledger as intent_revoked, reason ` +
+        `family_not_entitled): ${revoked.map((i) => i.intent_id).join(", ")}\n`
     );
   }
   return revoked;

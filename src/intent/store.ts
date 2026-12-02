@@ -132,10 +132,11 @@ export class IntentStore {
 
   // Revoke every active intent the predicate rejects and return them with status "revoked", so the
   // caller can emit INTENT_REVOKED. OPERATOR path (boot reconciliation), not buyer-scoped.
-  revokeUnless(keep: (intent: Intent) => boolean): Intent[] {
+  // A lapsed intent is left for sweepExpired, so it ends as expired whatever the call order.
+  revokeUnless(keep: (intent: Intent) => boolean, now: Date = new Date()): Intent[] {
     const revoked: Intent[] = [];
     for (const [id, intent] of this.byId) {
-      if (intent.status === "active" && !keep(intent)) {
+      if (intent.status === "active" && Date.parse(intent.expires_at) > now.getTime() && !keep(intent)) {
         revoked.push({ ...intent, status: "revoked" });
         this.byId.delete(id);
       }
