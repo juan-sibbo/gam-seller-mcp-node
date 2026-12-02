@@ -380,7 +380,7 @@ describe("server integration — get_forecast", () => {
   });
 
   it("returns a synthetic bucket for an entitled buyer and audits FORECAST_REQUEST", async () => {
-    const result = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "fam-demo-01", period: "Q4-2026" });
+    const result = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026" });
     expect(result.isError).toBeFalsy();
     const body = JSON.parse(firstText(result));
     expect(["low", "mid", "high"]).toContain(body.bucket);
@@ -394,21 +394,21 @@ describe("server integration — get_forecast", () => {
   });
 
   it("never writes raw buyer_id into the ledger (pseudonymization on the wire path)", async () => {
-    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "fam-demo-01", period: "Q4-2026" });
+    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026" });
     const serialized = JSON.stringify(ctx.ledger.allEntries());
     expect(serialized).not.toContain(ENTITLED_BUYER);
     expect(serialized).toContain("psn_");
   });
 
   it("DENIES forecast for a buyer whose token sub is unknown without consuming forecast rate state", async () => {
-    const denied = await callAuthed(ctx, "get_forecast", UNKNOWN_BUYER, { family_id: "fam-demo-01", period: "Q4-2026" });
+    const denied = await callAuthed(ctx, "get_forecast", UNKNOWN_BUYER, { family_id: "display-ros", period: "Q4-2026" });
     expect(denied.isError).toBe(true);
     expect(JSON.parse(firstText(denied)).code).toBe("AUTH_FAILED");
   });
 
   it("keeps the ledger hash-chain valid after a burst of mixed requests", async () => {
     await callAuthed(ctx, "discover_products", ENTITLED_BUYER);
-    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "f1", period: "Q4-2026" });
+    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026" });
     await callAuthed(ctx, "discover_products", UNKNOWN_BUYER);
 
     expect(ctx.ledger.size()).toBeGreaterThanOrEqual(3);
@@ -416,10 +416,10 @@ describe("server integration — get_forecast", () => {
   });
 
   it("SEC-GATE-3: a repeated client_request_id is denied as INVALID_REQUEST with a generic message", async () => {
-    const first = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "fam-demo-01", period: "Q4-2026", client_request_id: "dup-fc-1" });
+    const first = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026", client_request_id: "dup-fc-1" });
     expect(first.isError).toBeFalsy();
 
-    const second = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "fam-demo-01", period: "Q4-2026", client_request_id: "dup-fc-1" });
+    const second = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026", client_request_id: "dup-fc-1" });
     expect(second.isError).toBe(true);
     const envelope = JSON.parse(firstText(second));
     expect(envelope.code).toBe("INVALID_REQUEST");
@@ -430,11 +430,11 @@ describe("server integration — get_forecast", () => {
   });
 
   it("without client_request_id, repeated calls are not deduped (back-compat)", async () => {
-    const first = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "fam-demo-01", period: "Q4-2026" });
+    const first = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026" });
     expect(first.isError).toBeFalsy();
 
     // Use a distinct entitled buyer so this isn't caught by the rate limiter instead.
-    const second = await callAuthed(ctx, "get_forecast", "pilot-buyer-001", { family_id: "fam-demo-01", period: "Q4-2026" });
+    const second = await callAuthed(ctx, "get_forecast", "pilot-buyer-001", { family_id: "display-ros", period: "Q4-2026" });
     expect(second.isError).toBeFalsy();
   });
 });

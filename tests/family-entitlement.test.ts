@@ -18,6 +18,8 @@ import { createMemoryLedger } from "../src/audit/ledger.js";
 import { ReplayGuard } from "../src/audit/replay.js";
 import { IntentStore } from "../src/intent/store.js";
 import { ForecastEngine } from "../src/forecast/engine.js";
+import { ForecastUnavailableError, type ForecastSource } from "../src/forecast/source.js";
+import { EventClass } from "../src/audit/event.js";
 
 // Per-buyer family entitlements (catalog buyer_access) must hold on EVERY tool that takes a
 // family_id, not only on discover_products. In TEST_CATALOG_CONFIG, test-buyer-001 is entitled
@@ -25,8 +27,22 @@ import { ForecastEngine } from "../src/forecast/engine.js";
 const BUYER = "test-buyer-001";
 const ENTITLED_FAMILY = "display-ros";
 const NOT_ENTITLED_FAMILY = "branded-content";
+const NONEXISTENT_FAMILY = "no-such-family";
 
-async function setup() {
+// Mirrors GamForecastSource: a family outside its configuration is unknown_family.
+const gamLikeSource: ForecastSource = {
+  live: true,
+  async getAvailsBucket(family_id) {
+    if (family_id === NONEXISTENT_FAMILY) throw new ForecastUnavailableError("unknown_family");
+    return "low";
+  },
+  async getAvailability(family_id) {
+    if (family_id === NONEXISTENT_FAMILY) throw new ForecastUnavailableError("unknown_family");
+    return { units: 5_000, viewableUnits: null, asOf: null };
+  },
+};
+
+async function setup(forecastEngine = new ForecastEngine()) {
   const keyPair = await generateDevKeyPair();
   const issuer = new TokenIssuer(keyPair.privateKey);
   const ledger = createMemoryLedger();
@@ -48,7 +64,7 @@ async function setup() {
     catalog: new CatalogStore(TEST_CATALOG_CONFIG),
     pricingStore: new PricingStore(TEST_PRICING_CONFIG),
     rateLimiter: new RateLimiter(0),
-    forecastEngine: new ForecastEngine(),
+    forecastEngine,
     forecastRateLimiter: new RateLimiter(0),
     availabilityRateLimiter: new RateLimiter(0),
     intentRateLimiter: new RateLimiter(0),
@@ -94,5 +110,33 @@ describe("family entitlement on every family-taking tool", () => {
     const { call, intentStore } = await setup();
     await call("create_intent", { family_id: NOT_ENTITLED_FAMILY, period: "2026-10", price_ref: 45 });
     expect(intentStore.byBuyer(BUYER).filter((i) => i.family_id === NOT_ENTITLED_FAMILY)).toEqual([]);
+  });
+
+  for (const [sourceLabel, engine] of [
+    ["synthetic", () => new ForecastEngine()],
+    ["gam-like", () => new ForecastEngine(gamLikeSource)],
+  ] as const) {
+    for (const { tool, args } of FAMILY_TOOLS) {
+      it(`${tool} (${sourceLabel} source) answers a non-entitled family exactly as a nonexistent one`, async () => {
+        const { call } = await setup(engine());
+        const withoutRequestId = async (family_id: string) => {
+          const res = await call(tool, { ...args, family_id });
+          const { request_id, ...envelope } = JSON.parse(text(res)) as Record<string, unknown>;
+          expect(request_id).toBeTruthy();
+          return { isError: res.isError, envelope };
+        };
+        expect(await withoutRequestId(NOT_ENTITLED_FAMILY)).toEqual(await withoutRequestId(NONEXISTENT_FAMILY));
+      });
+    }
+  }
+
+  it("audits a refused family as a SCOPE_RESOLUTION deny without naming the family", async () => {
+    const { call, ledger } = await setup();
+    const res = await call("get_forecast", { family_id: NOT_ENTITLED_FAMILY, period: "2026-10" });
+    const { request_id } = JSON.parse(text(res)) as { request_id: string };
+    const denies = ledger
+      .allEntries()
+      .filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION && e.request_id === request_id && e.payload.outcome === "DENY");
+    expect(denies.map((e) => e.payload)).toEqual([{ outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_not_entitled" }]);
   });
 });
