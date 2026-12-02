@@ -130,19 +130,25 @@ fails closed (the node refuses to start) — the same contract as the other conf
 
 AdCP buyer agents and sales platforms such as `prebid/salesagent` 3.x check
 `https://<publisher-domain>/.well-known/adagents.json` to confirm that a publisher authorized a
-sales agent. This file is the
-[AdCP 3.2.12 adagents.json](https://adcontextprotocol.org/schemas/3.2.12/adagents.json). The
-publisher's root domain hosts it, not the node. To authorize this node, do these steps:
+sales agent. `adcp.json` is operator config, not that file. From it the node builds and serves the
+authoritative [AdCP 3.2.12 adagents.json](https://adcontextprotocol.org/schemas/3.2.12/adagents.json)
+at its own `/.well-known/adagents.json`. The publisher hosts only a small pointer to it. To
+authorize this node, do these steps:
 
 1. Copy [`config/examples/pilot-publisher/adcp.sample.json`](../config/examples/pilot-publisher/adcp.sample.json)
    to `adcp.json` in your `MCP_CONFIG_DIR`. Replace every `[[...]]` placeholder.
-   - `agent_url` is the exact MCP endpoint that buyers call, with its path
-     (`https://seller.example.com/mcp`). It must use `https://`.
+   - `agent_url` must be exactly the URL the node answers MCP at: `https://<node-host>/mcp`.
+     The node refuses a trailing slash, another path, credentials, a query, or a fragment.
+   - `publisher_domain` is the bare lowercase hostname that hosts the pointer (for example
+     `pubnews.com`; no scheme, port, or path). The node stamps it on every property, so another
+     domain that points at the node's file cannot reuse the properties.
    - `properties` lists the sites and apps the node sells. Each property needs a unique
-     `property_id` that uses only lowercase letters, digits, and underscores.
+     `property_id` that uses only lowercase letters, digits, and underscores. A `domain`
+     identifier must be a bare lowercase hostname.
 2. Start the node with `--http`. The node serves the authoritative document at
    `https://<node-host>/.well-known/adagents.json`. The document authorizes `agent_url` for
-   every `property_id`. Its `last_updated` value is the modification time of `adcp.json`.
+   every `property_id`. Its `last_updated` value is the modification time of `adcp.json`. The
+   node reads `adcp.json` only at boot, so restart it to apply an edit.
 3. Print the pointer file and host it at `https://<publisher-domain>/.well-known/adagents.json`:
 
    ```bash
@@ -153,15 +159,25 @@ publisher's root domain hosts it, not the node. To authorize this node, do these
    The pointer contains only `authoritative_location`, which points to the node's route. You
    can run the command next to a live node because it does not write state.
 
+The authoritative URL must answer `200` directly, with no redirect. Validators refuse
+redirects, so an http-to-https rewrite or a trailing-slash rewrite in front of the node breaks
+authorization.
+
+If the node host is the publisher domain (`agent_url` host equals `publisher_domain`), no
+pointer is needed. A pointer there would point at itself, and the official SDK rejects it as a
+circular `authoritative_location`. `gam-seller-adagents pointer` exits with code 3 and says so.
+Serve the node's document at the publisher's root directly instead.
+
 If the publisher already hosts an `adagents.json` that authorizes other agents, do not replace
 it with the pointer. A file is either a pointer or a full list of agents. Instead, copy
 `properties` and the node's `authorized_agents` entry from the node's document into the
 publisher's own file. Keep `property_id` values the same in both files.
 
-The node does not read `adcp.json` from the bundled demo, so `/.well-known/adagents.json`
-answers 404 until you provide the file. An invalid `adcp.json` prevents an `--http` boot. The
-node also refuses a file that has an unknown key, a duplicate `property_id`, a non-https
-`agent_url`, or an unfilled placeholder.
+The node serves an `adcp.json` found in `MCP_CONFIG_DIR` even in demo mode. It does not read
+one from the bundled demo, so `/.well-known/adagents.json` answers 404 until you provide the
+file. An invalid `adcp.json` prevents an `--http` boot. The node also refuses a file that has
+an unknown key, a duplicate `property_id`, an `agent_url` that is not exactly
+`https://<host>/mcp`, a missing or malformed `publisher_domain`, or an unfilled placeholder.
 
 ## Step 3 — Run
 
