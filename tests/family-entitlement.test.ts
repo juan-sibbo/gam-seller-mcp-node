@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { z } from "zod";
+import { assertFamilyScopeDeclared } from "../src/server.js";
 import { AllowedSurface } from "../src/policy/types.js";
 import { ForecastEngine } from "../src/forecast/engine.js";
 import { ForecastUnavailableError, type ForecastSource } from "../src/forecast/source.js";
@@ -81,6 +83,21 @@ describe("family entitlement on every family-taking tool", () => {
     const denies = ledger
       .allEntries()
       .filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION && e.request_id === request_id && e.payload.outcome === "DENY");
-    expect(denies.map((e) => e.payload)).toEqual([{ outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_not_entitled" }]);
+    expect(denies.map((e) => e.payload)).toEqual([{ outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_not_entitled", family_id: NOT_ENTITLED_FAMILY }]);
+  });
+});
+
+describe("family-scope registration check", () => {
+  it("refuses a tool that takes family_id without a family scope", () => {
+    expect(() => assertFamilyScopeDeclared("leaky_tool", { family_id: z.string() }, false)).toThrow(/family scope/);
+  });
+
+  it("refuses a family scope on a tool that takes no family_id", () => {
+    expect(() => assertFamilyScopeDeclared("odd_tool", { period: z.string() }, true)).toThrow(/family scope/);
+  });
+
+  it("accepts the two consistent shapes", () => {
+    expect(() => assertFamilyScopeDeclared("scoped", { family_id: z.string() }, true)).not.toThrow();
+    expect(() => assertFamilyScopeDeclared("unscoped", { period: z.string() }, false)).not.toThrow();
   });
 });

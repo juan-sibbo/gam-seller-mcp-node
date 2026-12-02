@@ -115,6 +115,14 @@ const REVOKE_INTENT_RATE_LIMIT_WINDOW_MS = 2_000;
 // Upper bound on check_availability's requested volume — far above any real campaign, rejects junk.
 const MAX_REQUESTED_IMPRESSIONS = 10_000_000_000;
 
+// Family-taking tools are found by the `family_id` input name. A tool that names it otherwise
+// escapes both this check and the G6 contract test.
+export function assertFamilyScopeDeclared(name: string, schema: z.ZodRawShape, hasFamilyScope: boolean): void {
+  if (("family_id" in schema) !== hasFamilyScope) {
+    throw new Error(`${name}: a tool takes family_id if and only if it declares a family scope`);
+  }
+}
+
 function buildServer(deps: ServerDeps): McpServer {
   const { store, validator, wellKnown, catalog, pricingStore, rateLimiter, forecastEngine, forecastRateLimiter, ledger, replayGuard, metricsRegistry } = deps;
   const availabilityRateLimiter = deps.availabilityRateLimiter ?? new RateLimiter();
@@ -235,11 +243,11 @@ function buildServer(deps: ServerDeps): McpServer {
     outcome: ToolOutcome;
   }
 
-  function isFamilyEntitled(buyer_id: string, family_id: string, surface: AllowedSurface, request_id: string): boolean {
+  function checkFamilyEntitlement(buyer_id: string, family_id: string, surface: AllowedSurface, request_id: string): boolean {
     if (catalog.discover(buyer_id).some((f) => f.family_id === family_id)) return true;
     ledger.append(
       EventClass.SCOPE_RESOLUTION,
-      { outcome: "DENY", surface, reason: "family_not_entitled" },
+      { outcome: "DENY", surface, reason: "family_not_entitled", family_id },
       { buyer_id, request_id }
     );
     return false;
@@ -266,9 +274,7 @@ function buildServer(deps: ServerDeps): McpServer {
     guard: { surface: AllowedSurface; metricTool: MetricTool; rateLimiter?: RateLimiter; disclosure: Disclosure; family?: FamilyScope },
     handle: (args: Args, ctx: GuardedContext) => ToolResult | Promise<ToolResult>
   ): void {
-    if (("family_id" in schema) !== (guard.family !== undefined)) {
-      throw new Error(`${name}: a tool takes family_id if and only if it declares a family scope`);
-    }
+    assertFamilyScopeDeclared(name, schema, guard.family !== undefined);
     server.tool(name, description, schema, annotations, async (args) => {
       const request_id = randomUUID();
       const { token, client_request_id } = args as { token?: string; client_request_id?: string };
@@ -315,7 +321,7 @@ function buildServer(deps: ServerDeps): McpServer {
       }
 
       // After the rate limit, so a refused family costs the same quota as an unknown one.
-      if (guard.family && !isFamilyEntitled(buyer_id, (args as { family_id: string }).family_id, guard.surface, request_id)) {
+      if (guard.family && !checkFamilyEntitlement(buyer_id, (args as { family_id: string }).family_id, guard.surface, request_id)) {
         recordOutcome(guard.metricTool, guard.family.outcome);
         return guard.family.unknownFamilyResult(request_id);
       }

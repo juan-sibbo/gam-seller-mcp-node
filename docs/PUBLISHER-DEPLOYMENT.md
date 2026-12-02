@@ -113,6 +113,8 @@ report export**, not a live API call — so the Low/Mid/High answers reflect rea
 }
 ```
 
+A seeded family is served only to buyers whose `catalog.json` `buyer_access` grants it. A family that is in `forecast.json` but in no grant is unreachable, like a family that does not exist.
+
 Each entry sets **exactly one** of `avail_impressions` (mapped through `thresholds`:
 `>= high → high`, `>= mid → mid`, else `low`) or a literal `bucket`. An unseeded family/period
 falls through to the synthetic source, so a partial seed still answers every request. A copy-ready
