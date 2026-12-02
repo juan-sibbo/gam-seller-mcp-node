@@ -376,7 +376,8 @@ it in the optional `disclosure` block of `gam.json` (or `forecast.json`):
   1k, 2k, 5k, 10k… Only if you prefer to show less; it is your commercial choice.
 
 Other GAM figures — matched, possible and reserved units, which reflect other buyers' bookings —
-are never used, and the audit ledger records the decision, not volumes.
+are never used, and the audit ledger records the decision, not volumes. Each refresh cycle is
+recorded as a `forecast_cache_fill` event with pair counts only (ok, failed, skipped).
 
 **Describe your families like a media kit.** In `catalog.json`, each family can carry `formats`
 (creative sizes, e.g. `"300x250"`), `channel` (`"display"` or `"video"`) and `properties` (the

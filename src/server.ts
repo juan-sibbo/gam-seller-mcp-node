@@ -607,22 +607,48 @@ function anchorHead(ledger: AuditLedger, anchor: HeadHashAnchor): void {
   ledger.append(EventClass.ANCHORING, { anchored_head_hash: record.head_hash, anchor_seq: record.seq });
 }
 
+// Boot-time restore verification — decision-package Bloque 2 §2.3. Fail-closed: a head-hash
+// mismatch or replay failure means the on-disk ledger is suspect, so the node refuses to serve
+// rather than append to an untrustworthy chain. A verified chain with prior state (any anchor
+// exists) records RESTORE before the boot anchor, so that anchor covers it. A first run (empty
+// ledger, no anchor) restored nothing and records nothing.
+function verifyRestoredLedger(ledger: AuditLedger, anchor: HeadHashAnchor): void {
+  const result = verifyAfterRestore(ledger.headHash(), () => ledger.replayVerify(), anchor, (seq) => ledger.hashAt(seq));
+  if (!result.valid) {
+    throw new Error(
+      `[audit] FATAL: ledger integrity check failed on startup (${result.error}) — ` +
+      `refusing to serve requests with a suspect chain. Investigate the ledger and anchor before restarting.`
+    );
+  }
+  const latest = anchor.latest();
+  if (latest === undefined) return;
+  ledger.append(EventClass.RESTORE, { restored_head_seq: ledger.headSeq(), anchor_seq: latest.seq });
+}
+
+// One snapshot fill, recorded as FORECAST_CACHE_FILL with pair counts only: no volumes, and no
+// error text (it can carry SOAP faults). Every cycle is recorded, a failed one included, so the
+// ledger shows when buyers were answered from an aging snapshot.
+async function refreshGamSnapshot(source: GamForecastSource, ledger: AuditLedger, cycle: "initial" | "refresh"): Promise<void> {
+  const r = await source.refresh();
+  ledger.append(EventClass.FORECAST_CACHE_FILL, { cycle, ok: r.ok, failed: r.failed, skipped: r.skipped });
+  process.stderr.write(
+    `[forecast] GAM ${cycle === "initial" ? "initial snapshot" : cycle}: ${r.ok} ok, ${r.failed} failed, ${r.skipped} skipped ` +
+      `(snapshot ${source.snapshotSize()} family/period pairs)\n`
+  );
+  for (const e of r.errors) process.stderr.write(`[forecast]   ${e}\n`);
+}
+
 // Live GAM forecast: first snapshot at boot (awaited, so buyers see live data from the first call
 // when GAM is reachable), then one refresh per forecast TTL. Refresh failures are logged and never
 // crash the node — stale entries are withheld by the source itself (GAM_MAX_STALENESS_MS).
-async function startGamRefresh(source: GamForecastSource): Promise<void> {
-  const runCycle = async (label: string): Promise<void> => {
-    const r = await source.refresh();
-    process.stderr.write(
-      `[forecast] GAM ${label}: ${r.ok} ok, ${r.failed} failed, ${r.skipped} skipped ` +
-        `(snapshot ${source.snapshotSize()} family/period pairs)\n`
-    );
-    for (const e of r.errors) process.stderr.write(`[forecast]   ${e}\n`);
-  };
+async function startGamRefresh(source: GamForecastSource, ledger: AuditLedger, anchor: HeadHashAnchor): Promise<void> {
   process.stderr.write(`[forecast] Live GAM forecast source active (config/gam.json) — synthetic: false.\n`);
-  await runCycle("initial snapshot");
+  await refreshGamSnapshot(source, ledger, "initial");
+  // On a first boot the boot anchor had an empty ledger to pin, so this fill would be the only,
+  // unanchored entry and any restart before the hourly anchor would fail no_anchor_but_non_empty_ledger.
+  anchorHead(ledger, anchor);
   setInterval(() => {
-    runCycle("refresh").catch((err: unknown) =>
+    refreshGamSnapshot(source, ledger, "refresh").catch((err: unknown) =>
       process.stderr.write(`[forecast] GAM refresh crashed: ${err instanceof Error ? err.message : String(err)}\n`)
     );
   }, GAM_REFRESH_INTERVAL_MS).unref();
@@ -722,7 +748,6 @@ async function main() {
   //   3. deterministic synthetic source (synthetic: true).
   const gamSource = loadGamForecastSourceFromFile();
   const forecastSource: ForecastSource = gamSource ?? loadForecastSourceFromFile();
-  if (gamSource) await startGamRefresh(gamSource);
   // With a live GAM source, families without formats/channel in catalog.json take them from their
   // forecast targeting, so discover_products describes what the buyer is forecasting.
   const catalog = gamSource ? baseCatalog.withMediaKitDefaults(gamSource.mediaKitHints()) : baseCatalog;
@@ -772,16 +797,7 @@ async function main() {
   const anchor = new HeadHashAnchor(await resolveAnchorSink());
 
   // B3 (Carril B 2026-08-07): verify chain integrity before serving any requests.
-  // Fail-closed: a head-hash mismatch or replay failure means the on-disk ledger is
-  // suspect — refuse to start rather than serve with an untrustworthy audit trail.
-  // First-run case (empty ledger, no anchor) is valid; verifyAfterRestore handles it.
-  const verifyResult = verifyAfterRestore(ledger.headHash(), () => ledger.replayVerify(), anchor, (seq) => ledger.hashAt(seq));
-  if (!verifyResult.valid) {
-    throw new Error(
-      `[audit] FATAL: ledger integrity check failed on startup (${verifyResult.error}) — ` +
-      `refusing to serve requests with a suspect chain. Investigate the ledger and anchor before restarting.`
-    );
-  }
+  verifyRestoredLedger(ledger, anchor);
   process.stderr.write("[audit] Ledger integrity verified on startup.\n");
 
   anchorHead(ledger, anchor); // anchor whatever survived the previous run
@@ -792,6 +808,9 @@ async function main() {
     anchorHead(ledger, anchor);
     void anchor.reconcile();
   }, ANCHOR_INTERVAL_MS).unref();
+
+  // After restore verification: each refresh cycle appends to the ledger.
+  if (gamSource) await startGamRefresh(gamSource, ledger, anchor);
 
   // Enforce ledger retention automatically (A3 SIGNED: 90d hot → 12m archive → purge).
   // Without this scheduled cycle, rotate()/purge() never run and the "automatic" purge
@@ -849,7 +868,7 @@ async function main() {
   process.stderr.write("GAM Seller MCP Node started (stdio; dev context, read-only MVP, G5 signed 04/07/26)\n");
 }
 
-export { buildServer, anchorHead, sweepExpiredIntents };
+export { buildServer, anchorHead, sweepExpiredIntents, verifyRestoredLedger, refreshGamSnapshot, startGamRefresh };
 export type { ServerDeps };
 
 // Only boot when executed directly — importing buildServer (tests, tooling) must not

@@ -14,7 +14,8 @@ Two lower-traffic paths run beside it and never inside a buyer request:
 
 - **Background cycles** started at boot in `main()`: head-hash anchoring (plus, when the operator
   opts in, externalizing anchors to a TSA or S3), ledger retention and pseudonym-key shredding,
-  and the intent TTL sweep.
+  the intent TTL sweep, and, when `config/gam.json` is present, the live GAM forecast snapshot
+  refresh.
 - **Operator tooling**: token issuance/revocation scripts and the GDPR data-subject-rights CLI
   (shipped as the `gam-seller-dsr` bin).
 
@@ -146,7 +147,12 @@ signed, cacheable document — cheap to verify, cheap to serve repeatedly.
 Every audit entry is pseudonymized before it is hashed into the chain, so the chain never carries
 a raw buyer identifier (attribution fields sit outside the hash input by design — see
 [ADR-4](adr/ADR-4.md)). Chain integrity is verified on startup, and a corrupt or tampered ledger
-stops the node (fail-closed). The head hash is anchored on a periodic cycle to an append-only
+stops the node (fail-closed). A verified restart records a `restore` event before the boot anchor,
+so that anchor covers it. Each GAM snapshot refresh records a `forecast_cache_fill` event with pair
+counts only. The ratified taxonomy (`src/audit/event.ts`) has 16 classes: 11 are emitted, and the
+5 with no behavior behind them yet (`soft_lock_*`, `operator_gate_*`) are listed in
+`RESERVED_EVENT_CLASSES` with the reason. `tests/audit-taxonomy.test.ts` fails if a class is
+neither emitted nor reserved. The head hash is anchored on a periodic cycle to an append-only
 sink: a local file by default, or — when the operator opts in via `MCP_ANCHOR_SINK` — an RFC 3161
 timestamp authority, an S3 Object Lock bucket, or a custom sink module. Only the head hash / anchor
 record leaves the process, and only from that background cycle.
