@@ -642,10 +642,20 @@ function sweepExpiredIntents(intentStore: IntentStore, ledger: AuditLedger, now:
 // An active intent may only stand on a family its buyer is granted now. Run at boot, it revokes
 // intents made before family entitlement was enforced, or left behind when catalog.json removes a
 // grant. The handoff sink is not told, so the ids go to stderr for the operator to retract.
+// Ids are printed and audited before the store changes: a crash part way leaves the intents in
+// place to be revoked again on the next boot (a duplicate record, never a missing one).
 function revokeUnentitledIntents(intentStore: IntentStore, catalog: CatalogStore, ledger: AuditLedger): Intent[] {
-  const granted = (buyer_id: string, family_id: string) =>
-    catalog.discover(buyer_id).some((f) => f.family_id === family_id);
-  const revoked = intentStore.revokeUnless((intent) => granted(intent.buyer_id, intent.family_id));
+  const granted = (intent: Intent) => catalog.discover(intent.buyer_id).some((f) => f.family_id === intent.family_id);
+  const revoked = intentStore
+    .activeAt()
+    .filter((intent) => !granted(intent))
+    .map((intent): Intent => ({ ...intent, status: "revoked" }));
+  if (revoked.length === 0) return revoked;
+  process.stderr.write(
+    `[intent] Revoking ${revoked.length} active intent(s) on families their buyer is not granted. ` +
+      `Retract them from the handoff destination (also in the ledger as intent_revoked, reason ` +
+      `family_not_entitled): ${revoked.map((i) => i.intent_id).join(", ")}\n`
+  );
   for (const intent of revoked) {
     ledger.append(
       EventClass.INTENT_REVOKED,
@@ -653,13 +663,7 @@ function revokeUnentitledIntents(intentStore: IntentStore, catalog: CatalogStore
       { buyer_id: intent.buyer_id }
     );
   }
-  if (revoked.length > 0) {
-    process.stderr.write(
-      `[intent] Revoked ${revoked.length} active intent(s) on families their buyer is not granted. ` +
-        `Retract them from the handoff destination (also in the ledger as intent_revoked, reason ` +
-        `family_not_entitled): ${revoked.map((i) => i.intent_id).join(", ")}\n`
-    );
-  }
+  intentStore.evict(revoked.map((i) => i.intent_id));
   return revoked;
 }
 
