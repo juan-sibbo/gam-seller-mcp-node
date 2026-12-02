@@ -33,7 +33,8 @@ COPY config ./config
 # Operator CLIs on PATH: `docker compose run --rm seller-mcp-node gam-seller-admin issue-token <id>`
 # (run with the node STOPPED — the owner lease refuses state writes against a live node).
 RUN ln -s /app/dist/admin/cli.js /usr/local/bin/gam-seller-admin \
-    && ln -s /app/dist/dsr/cli.js /usr/local/bin/gam-seller-dsr
+    && ln -s /app/dist/dsr/cli.js /usr/local/bin/gam-seller-dsr \
+    && ln -s /app/dist/adcp/cli.js /usr/local/bin/gam-seller-adagents
 
 # Non-root + persistent state dirs (RS256 keys, ledger/denylist)
 RUN addgroup -S mcp && adduser -S mcp -G mcp \
