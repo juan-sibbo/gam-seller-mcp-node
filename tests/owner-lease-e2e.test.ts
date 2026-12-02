@@ -72,10 +72,11 @@ async function buyerTraffic(port: number, token: string): Promise<void> {
 
 const ledgerPath = () => join(dataDir, "audit-ledger.json");
 const leasePath = () => join(dataDir, ".owner.lease");
-const issuanceCount = () =>
+const eventCount = (eventClass: string) =>
   (JSON.parse(readFileSync(ledgerPath(), "utf-8")).entries as Array<{ event_class: string }>).filter(
-    (e) => e.event_class === "token_issuance"
+    (e) => e.event_class === eventClass
   ).length;
+const issuanceCount = () => eventCount("token_issuance");
 
 beforeAll(() => {
   dataDir = mkdtempSync(join(tmpdir(), "lease-e2e-data-"));
@@ -143,6 +144,7 @@ describe("operator commands vs a live node (owner lease, end to end)", () => {
     const afterTraffic = startNode(PORT + 3);
     await waitHealthy(PORT + 3);
     expect(afterTraffic.log()).toMatch(/Ledger integrity verified on startup/);
+    expect(eventCount("restore"), "one restore per verified boot").toBe(3);
     afterTraffic.child.kill("SIGTERM");
     expect(await afterTraffic.exited).toBe(0);
   }, 90_000);
