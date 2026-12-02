@@ -70,6 +70,14 @@ export class CatalogStore {
       .filter((f): f is ProductFamily => f !== undefined);
   }
 
+  hasBuyer(buyer_id: string): boolean {
+    return this.buyerAccess.has(buyer_id);
+  }
+
+  hasFamily(family_id: string): boolean {
+    return this.families.has(family_id);
+  }
+
   familyCount(): number {
     return this.families.size;
   }

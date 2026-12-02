@@ -75,6 +75,9 @@ Every call flows through the same pipeline before any domain logic runs:
   [Rate limit]  N=1 / T=30s per buyer_id
        │
        ▼
+  [Family]      family_id outside the buyer's catalog grant → answered as an unknown family
+       │
+       ▼
   [Domain]      Catalog / ForecastEngine — synthetic, seeded or live GAM forecast snapshot
        │
        ▼

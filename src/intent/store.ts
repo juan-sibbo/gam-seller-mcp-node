@@ -130,6 +130,20 @@ export class IntentStore {
     return expired;
   }
 
+  // Active intents still inside their TTL. Read-only, so a caller can audit before it evicts.
+  // A lapsed intent is left for sweepExpired, so it ends as expired whatever the call order.
+  activeAt(now: Date = new Date()): Intent[] {
+    return Array.from(this.byId.values()).filter(
+      (intent) => intent.status === "active" && Date.parse(intent.expires_at) > now.getTime()
+    );
+  }
+
+  // Remove intents by id and persist once. OPERATOR path (boot reconciliation), not buyer-scoped.
+  evict(intent_ids: readonly string[]): void {
+    for (const id of intent_ids) this.byId.delete(id);
+    if (intent_ids.length > 0) this.save();
+  }
+
   // Count of live (non-terminal) intents held. Terminal ones are evicted on revoke/expiry.
   size(): number {
     return this.byId.size;

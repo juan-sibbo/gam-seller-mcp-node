@@ -27,7 +27,7 @@ import { WellKnownService } from "./discovery/well-known.js";
 import { CatalogStore, loadCatalogFromFile } from "./catalog/store.js";
 import { PricingStore, loadPricingFromFile } from "./pricing/store.js";
 import { projectFamily } from "./catalog/projection.js";
-import { IntentStore, DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH } from "./intent/store.js";
+import { IntentStore, type Intent, DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH } from "./intent/store.js";
 import { resolveHandoffSink, NullHandoffSink, type HandoffSink } from "./intent/handoff.js";
 import { RateLimiter } from "./rate-limiter/limiter.js";
 import { ForecastEngine } from "./forecast/engine.js";
@@ -114,6 +114,18 @@ interface ServerDeps {
 const REVOKE_INTENT_RATE_LIMIT_WINDOW_MS = 2_000;
 // Upper bound on check_availability's requested volume — far above any real campaign, rejects junk.
 const MAX_REQUESTED_IMPRESSIONS = 10_000_000_000;
+
+// Family-taking tools are found by the `family_id` input name, so it is the only family-like
+// input name allowed: any other would escape the family check.
+export function assertFamilyScopeDeclared(name: string, schema: z.ZodRawShape, hasFamilyScope: boolean): void {
+  const renamed = Object.keys(schema).filter((key) => /famil/i.test(key) && key !== "family_id");
+  if (renamed.length > 0) {
+    throw new Error(`${name}: a family input must be named family_id, not ${renamed.join(", ")}`);
+  }
+  if (("family_id" in schema) !== hasFamilyScope) {
+    throw new Error(`${name}: a tool takes family_id if and only if it declares a family scope`);
+  }
+}
 
 function buildServer(deps: ServerDeps): McpServer {
   const { store, validator, wellKnown, catalog, pricingStore, rateLimiter, forecastEngine, forecastRateLimiter, ledger, replayGuard, metricsRegistry } = deps;
@@ -227,14 +239,32 @@ function buildServer(deps: ServerDeps): McpServer {
     buyer_id: string;
     request_id: string;
   }
+  // A tool that takes a family_id serves only the families in the buyer's catalog entitlement.
+  // A refused family answers with the tool's own unknown-family result, so a buyer cannot tell
+  // a family it was not granted from one that does not exist.
+  interface FamilyScope {
+    unknownFamilyResult: (request_id: string) => ToolResult;
+    outcome: ToolOutcome;
+  }
+
+  // Only a catalog family is recorded: an unknown id is buyer-chosen text of any length.
+  function checkFamilyEntitlement(buyer_id: string, family_id: string, surface: AllowedSurface, request_id: string): boolean {
+    if (catalog.discover(buyer_id).some((f) => f.family_id === family_id)) return true;
+    const payload = catalog.hasFamily(family_id)
+      ? { outcome: "DENY", surface, reason: "family_not_entitled", family_id }
+      : { outcome: "DENY", surface, reason: "family_unknown" };
+    ledger.append(EventClass.SCOPE_RESOLUTION, payload, { buyer_id, request_id });
+    return false;
+  }
 
   // Register an AUTHENTICATED tool behind the uniform security prologue —
   // replay (SEC-GATE-3) → token auth (Bloque A) → policy (default-deny) → optional per-surface
-  // rate limit — before the domain handler runs. This makes the gate STRUCTURAL: an
-  // authenticated surface cannot be registered WITHOUT it (there is no raw server.tool path for
-  // authed tools), so the README's "adding a new tool cannot bypass this" holds by construction,
-  // not convention (#67 / C-02). The rate limiter stays per-surface: each tool passes its own
-  // instance (every authenticated tool has one since #80, revoke_intent included).
+  // rate limit → family entitlement (tools taking a family_id) — before the domain handler runs.
+  // This makes the gate STRUCTURAL: an authenticated surface cannot be registered WITHOUT it
+  // (there is no raw server.tool path for authed tools), so the README's "adding a new tool cannot
+  // bypass this" holds by construction, not convention (#67 / C-02). The rate limiter stays
+  // per-surface: each tool passes its own instance (every authenticated tool has one since #80,
+  // revoke_intent included).
   // Only `well_known_capabilities` (public trust anchor) is registered raw, by design.
   // The epilogue is the disclosure gate: every guarded tool MUST declare a strict response
   // schema (src/policy/disclosure.ts), and a response carrying any undeclared field is replaced
@@ -245,9 +275,10 @@ function buildServer(deps: ServerDeps): McpServer {
     description: string,
     schema: z.ZodRawShape,
     annotations: ToolAnnotations,
-    guard: { surface: AllowedSurface; metricTool: MetricTool; rateLimiter?: RateLimiter; disclosure: Disclosure },
+    guard: { surface: AllowedSurface; metricTool: MetricTool; rateLimiter?: RateLimiter; disclosure: Disclosure; family?: FamilyScope },
     handle: (args: Args, ctx: GuardedContext) => ToolResult | Promise<ToolResult>
   ): void {
+    assertFamilyScopeDeclared(name, schema, guard.family !== undefined);
     server.tool(name, description, schema, annotations, async (args) => {
       const request_id = randomUUID();
       const { token, client_request_id } = args as { token?: string; client_request_id?: string };
@@ -291,6 +322,12 @@ function buildServer(deps: ServerDeps): McpServer {
         metricsRegistry?.increment("mcp_rate_limited_total", { tool: guard.metricTool });
         recordOutcome(guard.metricTool, ToolOutcome.RATE_LIMITED);
         return rateLimitedResult(request_id);
+      }
+
+      // After the rate limit, so a refused family costs the same quota as an unknown one.
+      if (guard.family && !checkFamilyEntitlement(buyer_id, (args as { family_id: string }).family_id, guard.surface, request_id)) {
+        recordOutcome(guard.metricTool, guard.family.outcome);
+        return guard.family.unknownFamilyResult(request_id);
       }
 
       const result = await handle(args as Args, { buyer_id, request_id });
@@ -358,17 +395,23 @@ function buildServer(deps: ServerDeps): McpServer {
     }
   );
 
+  function forecastNotFoundResult(request_id: string) {
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(makeSafeError(ErrorCode.NOT_FOUND, "No forecast is available for this family and period.", request_id, CONTRACT_VERSION)) }],
+      isError: true,
+    };
+  }
+  const forecastFamilyScope: FamilyScope = { unknownFamilyResult: forecastNotFoundResult, outcome: ToolOutcome.UNAVAILABLE };
+
   // Buyer-safe mapping of a forecast-source failure: no source/GAM detail travels (a thrown message
   // would otherwise be echoed to the buyer by the MCP SDK). Unexpected errors go to the operator log.
   function forecastErrorResult(err: unknown, metricTool: MetricTool, request_id: string) {
     let code: ErrorCode;
     let message: string;
     if (err instanceof ForecastUnavailableError) {
-      [code, message] =
-        err.reason === "unknown_family" || err.reason === "unknown_period"
-          ? [ErrorCode.NOT_FOUND, "No forecast is available for this family and period."]
-          : [ErrorCode.UNAVAILABLE, "Forecast temporarily unavailable."];
       recordOutcome(metricTool, ToolOutcome.UNAVAILABLE);
+      if (err.reason === "unknown_family" || err.reason === "unknown_period") return forecastNotFoundResult(request_id);
+      [code, message] = [ErrorCode.UNAVAILABLE, "Forecast temporarily unavailable."];
     } else {
       process.stderr.write(`[forecast] source error: ${err instanceof Error ? err.message : String(err)}\n`);
       [code, message] = [ErrorCode.INTERNAL_ERROR, "An internal error occurred."];
@@ -394,7 +437,7 @@ function buildServer(deps: ServerDeps): McpServer {
       client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
     },
     { title: "Get Availability Forecast", readOnlyHint: true, openWorldHint: false },
-    { surface: AllowedSurface.FORECAST, metricTool: MetricTool.GET_FORECAST, rateLimiter: forecastRateLimiter, disclosure: ForecastDisclosure },
+    { surface: AllowedSurface.FORECAST, metricTool: MetricTool.GET_FORECAST, rateLimiter: forecastRateLimiter, disclosure: ForecastDisclosure, family: forecastFamilyScope },
     async ({ family_id, period }, { buyer_id, request_id }) => {
       let result;
       try {
@@ -430,7 +473,7 @@ function buildServer(deps: ServerDeps): McpServer {
       client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
     },
     { title: "Check Availability", readOnlyHint: true, openWorldHint: false },
-    { surface: AllowedSurface.FORECAST, metricTool: MetricTool.CHECK_AVAILABILITY, rateLimiter: availabilityRateLimiter, disclosure: CheckAvailabilityDisclosure },
+    { surface: AllowedSurface.FORECAST, metricTool: MetricTool.CHECK_AVAILABILITY, rateLimiter: availabilityRateLimiter, disclosure: CheckAvailabilityDisclosure, family: forecastFamilyScope },
     async ({ family_id, period, impressions }, { buyer_id, request_id }) => {
       let result;
       try {
@@ -455,7 +498,7 @@ function buildServer(deps: ServerDeps): McpServer {
   // AUTHENTICATED buyer expresses firm intent over a product at its CURRENT firm price,
   // with a TTL. NOT a GAM order nor a real inventory hold (SOFT_LOCK_* deferred to Tier 2)
   // — it is the A′-compatible handoff artifact the classic rails pick up. Zero GAM.
-  // Order mirrors the read tools: replay → token auth → policy → firm-price fail-closed → emit.
+  // Order mirrors the read tools: replay → token auth → policy → family entitlement → firm-price fail-closed → emit.
   // Anti-abuse — create_intent is the only write surface, so it throttles per buyer via its
   // own limiter (intentRateLimiter, N=1/T=30s), passed to the guard below.
   guardedTool<{ family_id: string; period: string; price_ref: number; token?: string; client_request_id?: string }>(
@@ -469,7 +512,7 @@ function buildServer(deps: ServerDeps): McpServer {
       client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
     },
     { title: "Create Buying Intent", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    { surface: AllowedSurface.INTENT, metricTool: MetricTool.CREATE_INTENT, rateLimiter: intentRateLimiter, disclosure: CreateIntentDisclosure },
+    { surface: AllowedSurface.INTENT, metricTool: MetricTool.CREATE_INTENT, rateLimiter: intentRateLimiter, disclosure: CreateIntentDisclosure, family: { unknownFamilyResult: invalidRequestResult, outcome: ToolOutcome.INVALID_REQUEST } },
     ({ family_id, period, price_ref }, { buyer_id, request_id }) => {
       // Fail-closed on a stale or non-matching firm price (plan §3): priceFor returns
       // undefined when the family is unknown OR its firm price has expired — never commit
@@ -594,6 +637,61 @@ function sweepExpiredIntents(intentStore: IntentStore, ledger: AuditLedger, now:
       { buyer_id: intent.buyer_id }
     );
   }
+}
+
+const FORCE_INTENT_RECONCILE_ENV = "MCP_FORCE_INTENT_RECONCILE";
+
+// An active intent may only stand on a family its buyer is granted now. Run at boot, it revokes
+// intents made before family entitlement was enforced, or left behind when catalog.json removes a
+// grant. The handoff sink is not told, so the ids go to stderr for the operator to retract.
+// Intents of a buyer missing from catalog.json are held unless forced: that is what a typo in a
+// buyer key looks like, and a revocation cannot be undone. Ids are printed and audited before the
+// store changes, and nothing is removed while the ledger cannot persist, so a revocation is never
+// left without its record.
+function revokeUnentitledIntents(
+  intentStore: IntentStore,
+  catalog: CatalogStore,
+  ledger: AuditLedger,
+  env: NodeJS.ProcessEnv = process.env,
+  demoCatalog: boolean = demoFallbackFiles().includes("catalog.json")
+): Intent[] {
+  if (demoCatalog) {
+    process.stderr.write("[intent] Demo catalog: skipping the boot revocation of intents on ungranted families.\n");
+    return [];
+  }
+  const granted = (intent: Intent) => catalog.discover(intent.buyer_id).some((f) => f.family_id === intent.family_id);
+  const ungranted = intentStore.activeAt().filter((intent) => !granted(intent));
+  const forced = ["1", "true", "yes"].includes((env[FORCE_INTENT_RECONCILE_ENV] ?? "").trim().toLowerCase());
+  const held = forced ? [] : ungranted.filter((intent) => !catalog.hasBuyer(intent.buyer_id));
+  if (held.length > 0) {
+    process.stderr.write(
+      `[intent] WARNING: holding ${held.length} active intent(s) of buyers missing from catalog.json, which ` +
+        `usually means a typo in a buyer key. Fix catalog.json and restart, or set ` +
+        `${FORCE_INTENT_RECONCILE_ENV}=1 to revoke them: ${held.map((i) => i.intent_id).join(", ")}\n`
+    );
+  }
+  const revoked = ungranted
+    .filter((intent) => !held.includes(intent))
+    .map((intent): Intent => ({ ...intent, status: "revoked" }));
+  if (revoked.length === 0) return revoked;
+  process.stderr.write(
+    `[intent] Revoking ${revoked.length} active intent(s) on families their buyer is not granted. ` +
+      `Retract them from the handoff destination (also in the ledger as intent_revoked, reason ` +
+      `family_not_entitled): ${revoked.map((i) => i.intent_id).join(", ")}\n`
+  );
+  for (const intent of revoked) {
+    ledger.append(
+      EventClass.INTENT_REVOKED,
+      { intent_id: intent.intent_id, reason: "family_not_entitled" },
+      { buyer_id: intent.buyer_id }
+    );
+  }
+  if (!ledger.isPersistenceHealthy()) {
+    process.stderr.write("[intent] ERROR: the ledger could not persist the revocations; the intents stay stored until a later boot.\n");
+    return [];
+  }
+  intentStore.evict(revoked.map((i) => i.intent_id));
+  return revoked;
 }
 
 // Anchor the ledger head externally — decision-package Bloque 2 §2.2 (60-min batch, RATIFIED).
@@ -810,9 +908,13 @@ async function main() {
   // during downtime (issue #50) — the reloaded set must not leave a dangling INTENT_CREATED
   // with no terminal event — then on a timer.
   sweepExpiredIntents(intentStore, ledger);
+  revokeUnentitledIntents(intentStore, catalog, ledger);
   setInterval(() => sweepExpiredIntents(intentStore, ledger), INTENT_SWEEP_INTERVAL_MS).unref();
 
   const deps: ServerDeps = { store, issuer, validator, wellKnown, catalog, pricingStore, rateLimiter, forecastEngine, forecastRateLimiter, availabilityRateLimiter, ledger, replayGuard, intentStore, intentRateLimiter, revokeIntentRateLimiter, metricsRegistry, handoffSink };
+  // Built before either transport serves: over HTTP a server is built per session, so a tool
+  // registration error would otherwise surface only at initialize while /health says ok.
+  const server = buildServer(deps);
 
   // Fase A: --http serves StreamableHTTP on 127.0.0.1 (external bind = infra act, #8/#10).
   // Default remains stdio for MCP-host usage.
@@ -842,14 +944,13 @@ async function main() {
     return;
   }
 
-  const server = buildServer(deps);
   const transport = new StdioServerTransport();
 
   await server.connect(transport);
   process.stderr.write("GAM Seller MCP Node started (stdio; dev context, read-only MVP, G5 signed 04/07/26)\n");
 }
 
-export { buildServer, anchorHead, sweepExpiredIntents };
+export { buildServer, anchorHead, sweepExpiredIntents, revokeUnentitledIntents };
 export type { ServerDeps };
 
 // Only boot when executed directly — importing buildServer (tests, tooling) must not

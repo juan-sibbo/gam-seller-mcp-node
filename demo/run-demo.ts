@@ -107,7 +107,10 @@ async function main(): Promise<void> {
     issuer,
     validator,
     wellKnown,
-    catalog: new CatalogStore(TEST_CATALOG_CONFIG),
+    catalog: new CatalogStore({
+      ...TEST_CATALOG_CONFIG,
+      buyer_access: { ...TEST_CATALOG_CONFIG.buyer_access, [PRICE_PROBE_BUYER]: [FAMILY] },
+    }),
     pricingStore: new PricingStore(TEST_PRICING_CONFIG),
     rateLimiter: new RateLimiter(),
     forecastEngine: new ForecastEngine(),
