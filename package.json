@@ -65,7 +65,8 @@
     "start:http": "node dist/server.js --http",
     "demo": "tsx demo/run-demo.ts",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "fetch:adcp-schemas": "node scripts/fetch-adcp-schemas.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.30.0",
