@@ -24,7 +24,7 @@ import { TokenValidator } from "./identity/validator.js";
 import { Denylist, DEV_DENYLIST_PATH } from "./identity/denylist.js";
 import { BUYER_ISS, BUYER_AUD } from "./identity/types.js";
 import { WellKnownService } from "./discovery/well-known.js";
-import { CatalogStore, loadCatalogFromFile } from "./catalog/store.js";
+import { CatalogStore, FAMILY_ID_RE, loadCatalogFromFile } from "./catalog/store.js";
 import { PricingStore, loadPricingFromFile } from "./pricing/store.js";
 import { projectFamily } from "./catalog/projection.js";
 import { IntentStore, type Intent, DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH } from "./intent/store.js";
@@ -34,6 +34,7 @@ import { ForecastEngine } from "./forecast/engine.js";
 import { loadForecastSourceFromFile, SeededForecastSource } from "./forecast/seeded-source.js";
 import { ForecastUnavailableError, GAM_REFRESH_INTERVAL_MS, loadGamForecastSourceFromFile, type GamForecastSource } from "./forecast/gam-source.js";
 import type { ForecastSource } from "./forecast/source.js";
+import { PERIOD_RE } from "./forecast/period.js";
 import { loadDisclosurePolicyFromFile } from "./forecast/disclosure-policy.js";
 import { loadDeploymentConfigFromFile } from "./config/deployment.js";
 import { isDemoMode, demoFallbackFiles, assertOperatorConfigWhenRequired, requiresIdempotencyKey } from "./config/resolve.js";
@@ -64,6 +65,17 @@ const INTENT_SWEEP_INTERVAL_MS = 60_000;
 // access to, and the TTL of the ready-to-use token the node prints on boot in demo mode.
 const DEMO_BUYER_ID = "pilot-buyer-001";
 const DEMO_TOKEN_TTL_SECONDS = 24 * 60 * 60;
+
+// Buyer-supplied strings, bounded so the SDK refuses an oversized or malformed value before any
+// handler runs and nothing of it reaches the ledger. A buyer JWT (RS256, a handful of claims) is
+// under 1 KB; the token cap leaves room for larger claim sets.
+const MAX_TOKEN_LENGTH = 8 * 1024;
+const CLIENT_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const TOKEN_INPUT = z.string().max(MAX_TOKEN_LENGTH).optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub.");
+const CLIENT_REQUEST_ID_INPUT = z.string().regex(CLIENT_REQUEST_ID_RE).optional().describe("Idempotency key for replay detection (1-128 of A-Z a-z 0-9 . _ : -) — required on every call unless the operator opted out; fresh value per call");
+const FAMILY_ID_INPUT = z.string().regex(FAMILY_ID_RE).describe("Product family ID from discover_products");
+const PERIOD_INPUT = z.string().regex(PERIOD_RE).describe("Target period: YYYY-MM or Qn-YYYY (e.g. 2026-10, Q4-2026)");
+const INTENT_ID_INPUT = z.uuid().describe("The intent_id returned by create_intent");
 
 interface ServerDeps {
   store: EntitlementStore;
@@ -373,8 +385,8 @@ function buildServer(deps: ServerDeps): McpServer {
     "discover_products",
     "Discover coarse product families available to this buyer.",
     {
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Discover Products", readOnlyHint: true, openWorldHint: false },
     { surface: AllowedSurface.PRODUCT_DISCOVERY, metricTool: MetricTool.DISCOVER_PRODUCTS, rateLimiter, disclosure: DiscoverProductsDisclosure },
@@ -429,10 +441,10 @@ function buildServer(deps: ServerDeps): McpServer {
     "get_forecast",
     "Get a coarse availability forecast (Low/Mid/High) for a product family and period. `synthetic` tells whether the bucket comes from a live ad-server forecast.",
     {
-      family_id: z.string().describe("Product family ID from discover_products"),
-      period: z.string().describe("Target period (e.g. Q4-2026, 2026-10)"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      family_id: FAMILY_ID_INPUT,
+      period: PERIOD_INPUT,
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Get Availability Forecast", readOnlyHint: true, openWorldHint: false },
     { surface: AllowedSurface.FORECAST, metricTool: MetricTool.GET_FORECAST, rateLimiter: forecastRateLimiter, disclosure: ForecastDisclosure, family: forecastFamilyScope },
@@ -464,11 +476,11 @@ function buildServer(deps: ServerDeps): McpServer {
     "check_availability",
     "Check whether the publisher can deliver a number of impressions of a product family in a period. Returns available, partial (with the volume it can offer) or unavailable, the viewable share when forecast, and — if the volume does not fit — up to 3 alternative periods or families where it does. Figures are forecast estimates, rounded down (2 significant figures by default), not reservations.",
     {
-      family_id: z.string().describe("Product family ID from discover_products"),
-      period: z.string().describe("Target period (e.g. 2026-10, Q4-2026)"),
+      family_id: FAMILY_ID_INPUT,
+      period: PERIOD_INPUT,
       impressions: z.number().int().positive().max(MAX_REQUESTED_IMPRESSIONS).describe("Impressions the buyer wants to deliver in the period"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Check Availability", readOnlyHint: true, openWorldHint: false },
     { surface: AllowedSurface.FORECAST, metricTool: MetricTool.CHECK_AVAILABILITY, rateLimiter: availabilityRateLimiter, disclosure: CheckAvailabilityDisclosure, family: forecastFamilyScope },
@@ -503,11 +515,11 @@ function buildServer(deps: ServerDeps): McpServer {
     "create_intent",
     "Register a firm buying intent over a product family at its current firm price (soft commitment with TTL). Not a GAM order or inventory hold.",
     {
-      family_id: z.string().describe("Product family ID from discover_products"),
-      period: z.string().describe("Target period (e.g. Q4-2026, 2026-10)"),
+      family_id: FAMILY_ID_INPUT,
+      period: PERIOD_INPUT,
       price_ref: z.number().describe("The firm list price the buyer commits to; must match the family's current firm price"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Create Buying Intent", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     { surface: AllowedSurface.INTENT, metricTool: MetricTool.CREATE_INTENT, rateLimiter: intentRateLimiter, disclosure: CreateIntentDisclosure, family: { unknownFamilyResult: invalidRequestResult, outcome: ToolOutcome.INVALID_REQUEST } },
@@ -594,9 +606,9 @@ function buildServer(deps: ServerDeps): McpServer {
     "revoke_intent",
     "Revoke one of your own active intents by id. Idempotent per client_request_id.",
     {
-      intent_id: z.string().describe("The intent_id returned by create_intent"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      intent_id: INTENT_ID_INPUT,
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Revoke Buying Intent", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     { surface: AllowedSurface.INTENT, metricTool: MetricTool.REVOKE_INTENT, rateLimiter: revokeIntentRateLimiter, disclosure: RevokeIntentDisclosure },

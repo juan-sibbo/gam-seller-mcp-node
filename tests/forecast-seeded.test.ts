@@ -38,65 +38,55 @@ describe("SeededForecastSource — fromConfig", () => {
   it("maps avail_impressions through the DEFAULT thresholds", async () => {
     const src = SeededForecastSource.fromConfig({
       buckets: [
-        { family_id: "a", period: "P", avail_impressions: DEFAULT_FORECAST_THRESHOLDS.high },     // >= high → high
-        { family_id: "b", period: "P", avail_impressions: DEFAULT_FORECAST_THRESHOLDS.mid },      // >= mid  → mid
-        { family_id: "c", period: "P", avail_impressions: DEFAULT_FORECAST_THRESHOLDS.mid - 1 },  // <  mid  → low
+        { family_id: "a", period: "2026-10", avail_impressions: DEFAULT_FORECAST_THRESHOLDS.high },     // >= high → high
+        { family_id: "b", period: "2026-10", avail_impressions: DEFAULT_FORECAST_THRESHOLDS.mid },      // >= mid  → mid
+        { family_id: "c", period: "2026-10", avail_impressions: DEFAULT_FORECAST_THRESHOLDS.mid - 1 },  // <  mid  → low
       ],
     });
-    expect(await src.getAvailsBucket("a", "P")).toBe(FORECAST_BUCKET.HIGH);
-    expect(await src.getAvailsBucket("b", "P")).toBe(FORECAST_BUCKET.MID);
-    expect(await src.getAvailsBucket("c", "P")).toBe(FORECAST_BUCKET.LOW);
+    expect(await src.getAvailsBucket("a", "2026-10")).toBe(FORECAST_BUCKET.HIGH);
+    expect(await src.getAvailsBucket("b", "2026-10")).toBe(FORECAST_BUCKET.MID);
+    expect(await src.getAvailsBucket("c", "2026-10")).toBe(FORECAST_BUCKET.LOW);
   });
 
   it("honors custom thresholds", async () => {
     const src = SeededForecastSource.fromConfig({
       thresholds: { mid: 10, high: 100 },
       buckets: [
-        { family_id: "a", period: "P", avail_impressions: 100 },
-        { family_id: "b", period: "P", avail_impressions: 50 },
-        { family_id: "c", period: "P", avail_impressions: 9 },
+        { family_id: "a", period: "2026-10", avail_impressions: 100 },
+        { family_id: "b", period: "2026-10", avail_impressions: 50 },
+        { family_id: "c", period: "2026-10", avail_impressions: 9 },
       ],
     });
-    expect(await src.getAvailsBucket("a", "P")).toBe(FORECAST_BUCKET.HIGH);
-    expect(await src.getAvailsBucket("b", "P")).toBe(FORECAST_BUCKET.MID);
-    expect(await src.getAvailsBucket("c", "P")).toBe(FORECAST_BUCKET.LOW);
+    expect(await src.getAvailsBucket("a", "2026-10")).toBe(FORECAST_BUCKET.HIGH);
+    expect(await src.getAvailsBucket("b", "2026-10")).toBe(FORECAST_BUCKET.MID);
+    expect(await src.getAvailsBucket("c", "2026-10")).toBe(FORECAST_BUCKET.LOW);
   });
 
   it("falls through to the fallback source for an UNSEEDED family/period (partial seed)", async () => {
     const fallback = new RecordingFallback(FORECAST_BUCKET.LOW);
     const src = SeededForecastSource.fromConfig(
-      { buckets: [{ family_id: "seeded", period: "P", bucket: "high" }] },
+      { buckets: [{ family_id: "seeded", period: "2026-10", bucket: "high" }] },
       fallback
     );
-    expect(await src.getAvailsBucket("seeded", "P")).toBe(FORECAST_BUCKET.HIGH);
+    expect(await src.getAvailsBucket("seeded", "2026-10")).toBe(FORECAST_BUCKET.HIGH);
     expect(fallback.calls).toHaveLength(0); // a seeded hit never consults the fallback
-    expect(await src.getAvailsBucket("other", "P")).toBe(FORECAST_BUCKET.LOW);
-    expect(fallback.calls).toEqual([["other", "P"]]);
+    expect(await src.getAvailsBucket("other", "2026-10")).toBe(FORECAST_BUCKET.LOW);
+    expect(fallback.calls).toEqual([["other", "2026-10"]]);
   });
 
-  it("uses collision-proof keys across family/period boundaries", async () => {
-    const src = SeededForecastSource.fromConfig({
-      buckets: [
-        { family_id: "a", period: "b c", bucket: "high" },
-        { family_id: "a b", period: "c", bucket: "low" },
-      ],
-    });
-    expect(await src.getAvailsBucket("a", "b c")).toBe(FORECAST_BUCKET.HIGH);
-    expect(await src.getAvailsBucket("a b", "c")).toBe(FORECAST_BUCKET.LOW);
-  });
 });
 
 describe("SeededForecastSource — fail-closed validation", () => {
   const cases: Array<[string, unknown]> = [
     ["not an object", 42],
     ["missing buckets array", { thresholds: { mid: 1, high: 2 } }],
-    ["empty family_id", { buckets: [{ family_id: "", period: "P", bucket: "high" }] }],
+    ["empty family_id", { buckets: [{ family_id: "", period: "2026-10", bucket: "high" }] }],
     ["empty period", { buckets: [{ family_id: "a", period: "", bucket: "high" }] }],
-    ["neither bucket nor avails", { buckets: [{ family_id: "a", period: "P" }] }],
-    ["both bucket and avails", { buckets: [{ family_id: "a", period: "P", bucket: "high", avail_impressions: 5 }] }],
-    ["invalid bucket literal", { buckets: [{ family_id: "a", period: "P", bucket: "huge" }] }],
-    ["negative avails", { buckets: [{ family_id: "a", period: "P", avail_impressions: -1 }] }],
-    ["non-finite avails", { buckets: [{ family_id: "a", period: "P", avail_impressions: Infinity }] }],
+    ["neither bucket nor avails", { buckets: [{ family_id: "a", period: "2026-10" }] }],
+    ["both bucket and avails", { buckets: [{ family_id: "a", period: "2026-10", bucket: "high", avail_impressions: 5 }] }],
+    ["invalid bucket literal", { buckets: [{ family_id: "a", period: "2026-10", bucket: "huge" }] }],
+    ["negative avails", { buckets: [{ family_id: "a", period: "2026-10", avail_impressions: -1 }] }],
+    ["non-finite avails", { buckets: [{ family_id: "a", period: "2026-10", avail_impressions: Infinity }] }],
     ["thresholds high < mid", { thresholds: { mid: 100, high: 10 }, buckets: [] }],
     ["threshold not a number", { thresholds: { mid: "x", high: 10 }, buckets: [] }],
   ];
@@ -137,7 +127,7 @@ describe("loadForecastSourceFromFile — opt-in loader", () => {
   });
 
   it("throws (fail-closed) when forecast.json is present but semantically invalid", () => {
-    writeFileSync(join(dir, FORECAST_CONFIG_FILE), JSON.stringify({ buckets: [{ family_id: "a", period: "P" }] }));
+    writeFileSync(join(dir, FORECAST_CONFIG_FILE), JSON.stringify({ buckets: [{ family_id: "a", period: "2026-10" }] }));
     expect(() => loadForecastSourceFromFile(new SyntheticForecastSource(), dir)).toThrow();
   });
 });

@@ -272,7 +272,7 @@ describe("server integration — policy gate on every authenticated surface (#67
     { name: "get_forecast", extra: { family_id: "fam-demo-01", period: "Q4-2026" } },
     { name: "check_availability", extra: { family_id: "fam-demo-01", period: "Q4-2026", impressions: 1000 } },
     { name: "create_intent", extra: { family_id: "fam-demo-01", period: "Q4-2026", price_ref: 1 } },
-    { name: "revoke_intent", extra: { intent_id: "any-id" } },
+    { name: "revoke_intent", extra: { intent_id: "00000000-0000-4000-8000-000000000000" } },
   ];
 
   it("exposes exactly the known tool surface (a new tool must be classified here)", async () => {
@@ -357,7 +357,7 @@ describe("server integration — rate limit on every authenticated surface (C-13
     { name: "get_forecast", extra: { family_id: FAMILY, period: PERIOD } },
     { name: "check_availability", extra: { family_id: FAMILY, period: PERIOD, impressions: 1000 } },
     { name: "create_intent", extra: { family_id: FAMILY, period: PERIOD, price_ref: FIRM_PRICE } },
-    { name: "revoke_intent", extra: { intent_id: "any-id" } },
+    { name: "revoke_intent", extra: { intent_id: "00000000-0000-4000-8000-000000000000" } },
   ];
 
   it("throttles a rapid second call from the same buyer on EVERY authenticated tool", async () => {
