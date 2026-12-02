@@ -130,6 +130,20 @@ export class IntentStore {
     return expired;
   }
 
+  // Revoke every active intent the predicate rejects and return them with status "revoked", so the
+  // caller can emit INTENT_REVOKED. OPERATOR path (boot reconciliation), not buyer-scoped.
+  revokeUnless(keep: (intent: Intent) => boolean): Intent[] {
+    const revoked: Intent[] = [];
+    for (const [id, intent] of this.byId) {
+      if (intent.status === "active" && !keep(intent)) {
+        revoked.push({ ...intent, status: "revoked" });
+        this.byId.delete(id);
+      }
+    }
+    if (revoked.length > 0) this.save();
+    return revoked;
+  }
+
   // Count of live (non-terminal) intents held. Terminal ones are evicted on revoke/expiry.
   size(): number {
     return this.byId.size;

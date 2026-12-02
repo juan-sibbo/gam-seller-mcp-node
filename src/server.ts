@@ -27,7 +27,7 @@ import { WellKnownService } from "./discovery/well-known.js";
 import { CatalogStore, loadCatalogFromFile } from "./catalog/store.js";
 import { PricingStore, loadPricingFromFile } from "./pricing/store.js";
 import { projectFamily } from "./catalog/projection.js";
-import { IntentStore, DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH } from "./intent/store.js";
+import { IntentStore, type Intent, DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH } from "./intent/store.js";
 import { resolveHandoffSink, NullHandoffSink, type HandoffSink } from "./intent/handoff.js";
 import { RateLimiter } from "./rate-limiter/limiter.js";
 import { ForecastEngine } from "./forecast/engine.js";
@@ -635,6 +635,29 @@ function sweepExpiredIntents(intentStore: IntentStore, ledger: AuditLedger, now:
   }
 }
 
+// An active intent may only stand on a family its buyer is granted now. Run at boot, it revokes
+// intents made before family entitlement was enforced, or left behind when catalog.json removes a
+// grant. The handoff sink is not told, so the ids go to stderr for the operator to retract.
+function revokeUnentitledIntents(intentStore: IntentStore, catalog: CatalogStore, ledger: AuditLedger): Intent[] {
+  const granted = (buyer_id: string, family_id: string) =>
+    catalog.discover(buyer_id).some((f) => f.family_id === family_id);
+  const revoked = intentStore.revokeUnless((intent) => granted(intent.buyer_id, intent.family_id));
+  for (const intent of revoked) {
+    ledger.append(
+      EventClass.INTENT_REVOKED,
+      { intent_id: intent.intent_id, reason: "family_not_entitled" },
+      { buyer_id: intent.buyer_id }
+    );
+  }
+  if (revoked.length > 0) {
+    process.stderr.write(
+      `[intent] Revoked ${revoked.length} active intent(s) on families their buyer is not granted. ` +
+        `Retract them from the handoff destination: ${revoked.map((i) => i.intent_id).join(", ")}\n`
+    );
+  }
+  return revoked;
+}
+
 // Anchor the ledger head externally — decision-package Bloque 2 §2.2 (60-min batch, RATIFIED).
 // Skips when the ledger is empty or the head hasn't moved since the last anchor.
 // The ANCHORING event is appended AFTER the anchor write, so the anchored hash always
@@ -849,6 +872,7 @@ async function main() {
   // during downtime (issue #50) — the reloaded set must not leave a dangling INTENT_CREATED
   // with no terminal event — then on a timer.
   sweepExpiredIntents(intentStore, ledger);
+  revokeUnentitledIntents(intentStore, catalog, ledger);
   setInterval(() => sweepExpiredIntents(intentStore, ledger), INTENT_SWEEP_INTERVAL_MS).unref();
 
   const deps: ServerDeps = { store, issuer, validator, wellKnown, catalog, pricingStore, rateLimiter, forecastEngine, forecastRateLimiter, availabilityRateLimiter, ledger, replayGuard, intentStore, intentRateLimiter, revokeIntentRateLimiter, metricsRegistry, handoffSink };
@@ -888,7 +912,7 @@ async function main() {
   process.stderr.write("GAM Seller MCP Node started (stdio; dev context, read-only MVP, G5 signed 04/07/26)\n");
 }
 
-export { buildServer, anchorHead, sweepExpiredIntents };
+export { buildServer, anchorHead, sweepExpiredIntents, revokeUnentitledIntents };
 export type { ServerDeps };
 
 // Only boot when executed directly — importing buildServer (tests, tooling) must not
