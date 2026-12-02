@@ -55,3 +55,10 @@ describe("adagents.json content", () => {
     );
   });
 });
+
+describe("publisher_domain binding", () => {
+  it("stamps publisher_domain on every property of the authoritative document", () => {
+    const doc = buildAuthoritativeAdagents(TEST_ADCP_CONFIG, new Date());
+    expect(doc.properties.map((p) => p.publisher_domain)).toEqual(["example.com", "example.com"]);
+  });
+});

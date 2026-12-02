@@ -66,6 +66,11 @@ describe("adcp.json validation", () => {
     ["an agent_url with credentials", { ...TEST_ADCP_CONFIG, agent_url: "https://u:p@seller.example.com/mcp" }, /agent_url: must not carry credentials/],
     ["an agent_url with a query", { ...TEST_ADCP_CONFIG, agent_url: "https://seller.example.com/mcp?x=1" }, /agent_url: must not carry a query string/],
     ["an agent_url with a fragment", { ...TEST_ADCP_CONFIG, agent_url: "https://seller.example.com/mcp#f" }, /agent_url: must not carry a fragment/],
+    ["a missing publisher_domain", { ...TEST_ADCP_CONFIG, publisher_domain: undefined }, /publisher_domain/],
+    ["a publisher_domain with a scheme", { ...TEST_ADCP_CONFIG, publisher_domain: "https://example.com" }, /publisher_domain: must be a bare lowercase hostname/],
+    ["a publisher_domain with a port", { ...TEST_ADCP_CONFIG, publisher_domain: "example.com:8443" }, /publisher_domain: must be a bare lowercase hostname/],
+    ["a publisher_domain with a path", { ...TEST_ADCP_CONFIG, publisher_domain: "example.com/news" }, /publisher_domain: must be a bare lowercase hostname/],
+    ["an uppercase publisher_domain", { ...TEST_ADCP_CONFIG, publisher_domain: "Example.com" }, /publisher_domain: must be a bare lowercase hostname/],
     ["no properties", { ...TEST_ADCP_CONFIG, properties: [] }, /properties: needs at least one property/],
     [
       "a duplicate property_id",

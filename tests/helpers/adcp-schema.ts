@@ -32,6 +32,7 @@ export function adagentsValidator(): (doc: unknown) => { valid: boolean; errors:
 
 export const TEST_ADCP_CONFIG: AdcpConfig = {
   agent_url: "https://seller.example.com/mcp",
+  publisher_domain: "example.com",
   authorized_for: "Guaranteed and non-guaranteed display and video on example.com properties",
   contact: { name: "Example Ad Ops", email: "adops@example.com" },
   properties: [

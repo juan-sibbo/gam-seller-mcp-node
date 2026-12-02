@@ -63,17 +63,20 @@ export interface Property {
   readonly name: string;
   readonly identifiers: readonly PropertyIdentifier[];
   readonly tags?: readonly string[];
+  // Where adagents.json is checked for this property; stamped by the builder so a foreign domain
+  // that points at the node's public file cannot inherit the properties.
+  readonly publisher_domain?: string;
 }
 
 export interface Contact {
   readonly name: string;
   readonly email: string;
-  readonly domain?: string;
 }
 
 // The operator's adcp.json, after validation.
 export interface AdcpConfig {
   readonly agent_url: string;
+  readonly publisher_domain: string;
   readonly authorized_for: string;
   readonly contact: Contact;
   readonly properties: readonly Property[];
@@ -104,7 +107,7 @@ export function buildAuthoritativeAdagents(config: AdcpConfig, lastUpdated: Date
   return {
     $schema: ADAGENTS_SCHEMA_URL,
     contact: config.contact,
-    properties: config.properties,
+    properties: config.properties.map((p) => ({ ...p, publisher_domain: config.publisher_domain })),
     authorized_agents: [
       {
         url: config.agent_url,

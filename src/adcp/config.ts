@@ -31,6 +31,9 @@ const agentUrl = z.string().superRefine((value, ctx) => {
   if (problem) ctx.addIssue({ code: "custom", message: problem });
 });
 
+const HOSTNAME_PATTERN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+const bareHostname = z.string().regex(HOSTNAME_PATTERN, "must be a bare lowercase hostname (no scheme, port, or path)");
+
 const propertySchema = z.strictObject({
   property_id: adcpId,
   property_type: z.enum(PROPERTY_TYPES),
@@ -47,6 +50,7 @@ const propertySchema = z.strictObject({
 const adcpConfigSchema = z.strictObject({
   _comment: z.string().optional(),
   agent_url: agentUrl,
+  publisher_domain: bareHostname,
   authorized_for: z.string().min(1),
   contact: z.strictObject({
     name: z.string().min(1).max(255),

@@ -1,6 +1,7 @@
 {
-  "_comment": "OPT-IN AdCP discovery. Copy to adcp.json inside your MCP_CONFIG_DIR and replace every placeholder in double square brackets; the node refuses to start while a placeholder remains. With it, the HTTP transport serves the authoritative adagents.json at /.well-known/adagents.json, and `gam-seller-adagents pointer` prints the file the publisher hosts at https://<publisher-domain>/.well-known/adagents.json. agent_url is the exact MCP endpoint buyers call, path included. Every property needs a unique property_id (lowercase letters, digits, underscore).",
+  "_comment": "OPT-IN AdCP discovery. Copy to adcp.json inside your MCP_CONFIG_DIR and replace every placeholder in double square brackets; the node refuses to start while a placeholder remains. With it, the HTTP transport serves the authoritative adagents.json at /.well-known/adagents.json, and `gam-seller-adagents pointer` prints the file the publisher hosts at https://<publisher-domain>/.well-known/adagents.json. agent_url is the exact MCP endpoint buyers call, path included. publisher_domain is the bare hostname that hosts the pointer (no scheme, port or path); it is stamped on every property so other domains cannot reuse them. Every property needs a unique property_id (lowercase letters, digits, underscore).",
   "agent_url": "https://[[node-host]]/mcp",
+  "publisher_domain": "[[publisher-domain]]",
   "authorized_for": "Display and video inventory on [[publisher-domain]], sold through the GAM seller MCP node",
   "contact": {
     "name": "[[publisher-name]] Ad Operations",
