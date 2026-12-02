@@ -115,9 +115,13 @@ const REVOKE_INTENT_RATE_LIMIT_WINDOW_MS = 2_000;
 // Upper bound on check_availability's requested volume — far above any real campaign, rejects junk.
 const MAX_REQUESTED_IMPRESSIONS = 10_000_000_000;
 
-// Family-taking tools are found by the `family_id` input name. A tool that names it otherwise
-// escapes both this check and the G6 contract test.
+// Family-taking tools are found by the `family_id` input name, so it is the only family-like
+// input name allowed: any other would escape the family check.
 export function assertFamilyScopeDeclared(name: string, schema: z.ZodRawShape, hasFamilyScope: boolean): void {
+  const renamed = Object.keys(schema).filter((key) => /famil/i.test(key) && key !== "family_id");
+  if (renamed.length > 0) {
+    throw new Error(`${name}: a family input must be named family_id, not ${renamed.join(", ")}`);
+  }
   if (("family_id" in schema) !== hasFamilyScope) {
     throw new Error(`${name}: a tool takes family_id if and only if it declares a family scope`);
   }
