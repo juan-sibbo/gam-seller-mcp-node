@@ -641,9 +641,12 @@ async function refreshGamSnapshot(source: GamForecastSource, ledger: AuditLedger
 // Live GAM forecast: first snapshot at boot (awaited, so buyers see live data from the first call
 // when GAM is reachable), then one refresh per forecast TTL. Refresh failures are logged and never
 // crash the node — stale entries are withheld by the source itself (GAM_MAX_STALENESS_MS).
-async function startGamRefresh(source: GamForecastSource, ledger: AuditLedger): Promise<void> {
+async function startGamRefresh(source: GamForecastSource, ledger: AuditLedger, anchor: HeadHashAnchor): Promise<void> {
   process.stderr.write(`[forecast] Live GAM forecast source active (config/gam.json) — synthetic: false.\n`);
   await refreshGamSnapshot(source, ledger, "initial");
+  // On a first boot the boot anchor had an empty ledger to pin, so this fill would be the only,
+  // unanchored entry and any restart before the hourly anchor would fail no_anchor_but_non_empty_ledger.
+  anchorHead(ledger, anchor);
   setInterval(() => {
     refreshGamSnapshot(source, ledger, "refresh").catch((err: unknown) =>
       process.stderr.write(`[forecast] GAM refresh crashed: ${err instanceof Error ? err.message : String(err)}\n`)
@@ -807,7 +810,7 @@ async function main() {
   }, ANCHOR_INTERVAL_MS).unref();
 
   // After restore verification: each refresh cycle appends to the ledger.
-  if (gamSource) await startGamRefresh(gamSource, ledger);
+  if (gamSource) await startGamRefresh(gamSource, ledger, anchor);
 
   // Enforce ledger retention automatically (A3 SIGNED: 90d hot → 12m archive → purge).
   // Without this scheduled cycle, rotate()/purge() never run and the "automatic" purge
