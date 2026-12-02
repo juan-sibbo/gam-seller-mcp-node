@@ -3,7 +3,7 @@ import { join } from "path";
 import { operatorConfigDir } from "../config/resolve.js";
 import { FORECAST_BUCKET, SyntheticForecastSource, type ForecastBucket } from "./engine.js";
 import type { AvailabilityEstimate, ForecastSource, ListedAvailability } from "./source.js";
-import { parsePeriod } from "./period.js";
+import { canonicalPeriod, parsePeriod } from "./period.js";
 
 // SeededForecastSource — a GAM-less forecast source seeded from operator-provided data (a
 // ONE-TIME GAM report export, NOT the live ForecastService/SOAP API). It lets a pilot run on the
@@ -55,7 +55,7 @@ interface SeededForecastConfig {
 // A JSON-encoded pair is a collision-proof composite key: ["a","b c"] and ["a b","c"] can never
 // serialize to the same string, so no family_id/period boundary ambiguity is possible.
 function seedKey(family_id: string, period: string): string {
-  return JSON.stringify([family_id, period]);
+  return JSON.stringify([family_id, canonicalPeriod(period) ?? period]);
 }
 
 export function bucketForImpressions(avails: number, t: ForecastThresholds): ForecastBucket {
@@ -143,7 +143,7 @@ export class SeededForecastSource implements ForecastSource {
       // A seed outside the buyer-facing period format could never be requested.
       if (parsePeriod(entry.period) === null) {
         throw new Error(
-          `[forecast] forecast.json buckets[${i}]: period ${JSON.stringify(entry.period)} is not YYYY-MM or Qn-YYYY.`
+          `[forecast] forecast.json buckets[${i}]: period ${JSON.stringify(entry.period)} is not YYYY-MM, Qn-YYYY or YYYY-Qn.`
         );
       }
       const hasBucket = entry.bucket !== undefined;

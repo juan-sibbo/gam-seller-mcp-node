@@ -5,7 +5,7 @@
 // Rate limit: N=1/T=30s per buyer_id applied in server.ts (same class as discover_products).
 
 import { DEFAULT_DISCLOSURE_POLICY, quantizeAvailability, type DisclosurePolicy } from "./disclosure-policy.js";
-import { parsePeriod } from "./period.js";
+import { canonicalPeriod, parsePeriod } from "./period.js";
 import type { AvailabilityEstimate, ForecastSource, ListedAvailability } from "./source.js";
 
 // Bucket values — s5-forecast-demo-mode-authorization §bucket-ranges (placeholder for demo).
@@ -121,7 +121,8 @@ export class ForecastEngine {
     private readonly policy: DisclosurePolicy = DEFAULT_DISCLOSURE_POLICY
   ) {}
 
-  async forecast(family_id: string, period: string): Promise<ForecastResult> {
+  async forecast(family_id: string, requested: string): Promise<ForecastResult> {
+    const period = canonicalPeriod(requested) ?? requested;
     const bucket = await this.source.getAvailsBucket(family_id, period);
     return {
       family_id,
@@ -141,10 +142,11 @@ export class ForecastEngine {
   // restricted to `allowedFamilies` (the buyer's entitled families) when given.
   async checkAvailability(
     family_id: string,
-    period: string,
+    periodInput: string,
     requested: number,
     allowedFamilies?: ReadonlySet<string>
   ): Promise<AvailabilityResult> {
+    const period = canonicalPeriod(periodInput) ?? periodInput;
     if (!this.source.getAvailability) {
       throw new Error("forecast source does not support availability checks");
     }

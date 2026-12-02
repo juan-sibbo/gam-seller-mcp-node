@@ -45,6 +45,15 @@ export function parsePeriod(period: string): PeriodRange | null {
   return null;
 }
 
+// The one spelling of a period, so every accepted alias reaches the same data: "2026-10" for a
+// month, "Q4-2026" for a quarter. null for anything parsePeriod refuses.
+export function canonicalPeriod(period: string): string | null {
+  const range = parsePeriod(period);
+  if (range === null) return null;
+  if (MONTH_RE.test(period)) return period;
+  return `Q${(range.start.month + 2) / 3}-${range.start.year}`;
+}
+
 export function compareDates(a: DateParts, b: DateParts): number {
   return a.year - b.year || a.month - b.month || a.day - b.day;
 }
