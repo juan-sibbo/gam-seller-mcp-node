@@ -1,0 +1,70 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { ADCP_CONFIG_FILE, loadAdcpConfigFromFile, parseAdcpConfig } from "../src/adcp/config.js";
+import { TEST_ADCP_CONFIG } from "./helpers/adcp-schema.js";
+
+const tempDirs: string[] = [];
+
+function configDirWith(content: string | undefined): string {
+  const dir = mkdtempSync(join(tmpdir(), "adcp-config-"));
+  tempDirs.push(dir);
+  if (content !== undefined) writeFileSync(join(dir, ADCP_CONFIG_FILE), content);
+  return dir;
+}
+
+afterEach(() => {
+  tempDirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true }));
+});
+
+const [webProperty] = TEST_ADCP_CONFIG.properties;
+
+describe("adcp.json loader", () => {
+  it("is off when the operator config dir has no adcp.json", () => {
+    expect(loadAdcpConfigFromFile(configDirWith(undefined))).toBeUndefined();
+  });
+
+  it("loads a valid file", () => {
+    const loaded = loadAdcpConfigFromFile(configDirWith(JSON.stringify(TEST_ADCP_CONFIG)));
+    expect(loaded?.config).toEqual(TEST_ADCP_CONFIG);
+    expect(loaded?.updatedAt).toBeInstanceOf(Date);
+  });
+
+  it("fails closed on malformed JSON", () => {
+    expect(() => loadAdcpConfigFromFile(configDirWith("{ not json"))).toThrow(/not valid JSON/);
+  });
+});
+
+describe("adcp.json validation", () => {
+  const rejects: Array<[string, unknown, RegExp]> = [
+    ["a non-https agent_url", { ...TEST_ADCP_CONFIG, agent_url: "http://seller.example.com/mcp" }, /agent_url: must be an https/],
+    ["no properties", { ...TEST_ADCP_CONFIG, properties: [] }, /properties: needs at least one property/],
+    [
+      "a duplicate property_id",
+      { ...TEST_ADCP_CONFIG, properties: [webProperty, webProperty] },
+      /every property_id must be unique/,
+    ],
+    [
+      "a property without property_id",
+      { ...TEST_ADCP_CONFIG, properties: [{ ...webProperty, property_id: undefined }] },
+      /properties\.0\.property_id/,
+    ],
+    [
+      "a property_id outside the schema pattern",
+      { ...TEST_ADCP_CONFIG, properties: [{ ...webProperty, property_id: "Example-Web" }] },
+      /properties\.0\.property_id: must match/,
+    ],
+    [
+      "an unfilled placeholder",
+      { ...TEST_ADCP_CONFIG, contact: { name: "[[PUBLISHER]] Ad Ops", email: "adops@example.com" } },
+      /placeholders at: contact\.name/,
+    ],
+    ["an invalid contact email", { ...TEST_ADCP_CONFIG, contact: { name: "Ops", email: "nope" } }, /contact\.email/],
+    ["an unknown key (typo)", { ...TEST_ADCP_CONFIG, authorised_for: "x" }, /authorised_for/],
+  ];
+
+  it.each(rejects)("rejects %s", (_label, raw, message) => {
+    expect(() => parseAdcpConfig(raw)).toThrow(message);
+  });
+});
