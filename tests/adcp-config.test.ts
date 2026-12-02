@@ -61,6 +61,11 @@ describe("bundled adcp.sample.json", () => {
 describe("adcp.json validation", () => {
   const rejects: Array<[string, unknown, RegExp]> = [
     ["a non-https agent_url", { ...TEST_ADCP_CONFIG, agent_url: "http://seller.example.com/mcp" }, /agent_url: must be an https/],
+    ["an agent_url with a trailing slash", { ...TEST_ADCP_CONFIG, agent_url: "https://seller.example.com/mcp/" }, /agent_url: path must be exactly \/mcp/],
+    ["an agent_url at the root", { ...TEST_ADCP_CONFIG, agent_url: "https://seller.example.com/" }, /agent_url: path must be exactly \/mcp/],
+    ["an agent_url with credentials", { ...TEST_ADCP_CONFIG, agent_url: "https://u:p@seller.example.com/mcp" }, /agent_url: must not carry credentials/],
+    ["an agent_url with a query", { ...TEST_ADCP_CONFIG, agent_url: "https://seller.example.com/mcp?x=1" }, /agent_url: must not carry a query string/],
+    ["an agent_url with a fragment", { ...TEST_ADCP_CONFIG, agent_url: "https://seller.example.com/mcp#f" }, /agent_url: must not carry a fragment/],
     ["no properties", { ...TEST_ADCP_CONFIG, properties: [] }, /properties: needs at least one property/],
     [
       "a duplicate property_id",

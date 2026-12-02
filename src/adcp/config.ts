@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "fs";
 import { join } from "path";
 import { z } from "zod";
 import { operatorConfigDir } from "../config/resolve.js";
+import { MCP_PATH } from "../http.js";
 import { ADCP_ID_PATTERN, IDENTIFIER_TYPES, PROPERTY_TYPES, type AdcpConfig } from "./adagents.js";
 
 export const ADCP_CONFIG_FILE = "adcp.json";
@@ -10,8 +11,24 @@ const PLACEHOLDER_MARKER = "[[";
 
 const adcpId = z.string().regex(ADCP_ID_PATTERN, "must match ^[a-z0-9_]+$");
 
-const httpsUrl = z.string().refine((value) => URL.canParse(value) && new URL(value).protocol === "https:", {
-  message: "must be an https:// URL",
+// agent_url is the string buyers match against authorized_agents[].url, so it must be exactly the
+// URL the node answers MCP at: https, the MCP path, nothing else.
+const agentUrl = z.string().superRefine((value, ctx) => {
+  if (!URL.canParse(value)) return void ctx.addIssue({ code: "custom", message: "must be an https:// URL" });
+  const url = new URL(value);
+  const problem =
+    url.protocol !== "https:"
+      ? "must be an https:// URL"
+      : url.username || url.password
+        ? "must not carry credentials"
+        : url.search
+          ? "must not carry a query string"
+          : url.hash
+            ? "must not carry a fragment"
+            : url.pathname !== MCP_PATH
+              ? `path must be exactly ${MCP_PATH} (the URL the node answers MCP at), got ${url.pathname}`
+              : undefined;
+  if (problem) ctx.addIssue({ code: "custom", message: problem });
 });
 
 const propertySchema = z.strictObject({
@@ -29,7 +46,7 @@ const propertySchema = z.strictObject({
 
 const adcpConfigSchema = z.strictObject({
   _comment: z.string().optional(),
-  agent_url: httpsUrl,
+  agent_url: agentUrl,
   authorized_for: z.string().min(1),
   contact: z.strictObject({
     name: z.string().min(1).max(255),
