@@ -126,6 +126,43 @@ template lives at [`config/examples/pilot-publisher/forecast.sample.json`](../co
 Omit the file entirely to keep the v1 synthetic behavior. A present-but-malformed `forecast.json`
 fails closed (the node refuses to start) — the same contract as the other config files.
 
+### `config/adcp.json` — AdCP discovery (optional)
+
+AdCP buyer agents and sales platforms such as `prebid/salesagent` 3.x check
+`https://<publisher-domain>/.well-known/adagents.json` to confirm that a publisher authorized a
+sales agent. This file is the
+[AdCP 3.2.12 adagents.json](https://adcontextprotocol.org/schemas/3.2.12/adagents.json). The
+publisher's root domain hosts it, not the node. To authorize this node, do these steps:
+
+1. Copy [`config/examples/pilot-publisher/adcp.sample.json`](../config/examples/pilot-publisher/adcp.sample.json)
+   to `adcp.json` in your `MCP_CONFIG_DIR`. Replace every `[[...]]` placeholder.
+   - `agent_url` is the exact MCP endpoint that buyers call, with its path
+     (`https://seller.example.com/mcp`). It must use `https://`.
+   - `properties` lists the sites and apps the node sells. Each property needs a unique
+     `property_id` that uses only lowercase letters, digits, and underscores.
+2. Start the node with `--http`. The node serves the authoritative document at
+   `https://<node-host>/.well-known/adagents.json`. The document authorizes `agent_url` for
+   every `property_id`. Its `last_updated` value is the modification time of `adcp.json`.
+3. Print the pointer file and host it at `https://<publisher-domain>/.well-known/adagents.json`:
+
+   ```bash
+   gam-seller-adagents pointer > adagents.json
+   # Docker: docker compose run --rm seller-mcp-node gam-seller-adagents pointer
+   ```
+
+   The pointer contains only `authoritative_location`, which points to the node's route. You
+   can run the command next to a live node because it does not write state.
+
+If the publisher already hosts an `adagents.json` that authorizes other agents, do not replace
+it with the pointer. A file is either a pointer or a full list of agents. Instead, copy
+`properties` and the node's `authorized_agents` entry from the node's document into the
+publisher's own file. Keep `property_id` values the same in both files.
+
+The node does not read `adcp.json` from the bundled demo, so `/.well-known/adagents.json`
+answers 404 until you provide the file. An invalid `adcp.json` prevents an `--http` boot. The
+node also refuses a file that has an unknown key, a duplicate `property_id`, a non-https
+`agent_url`, or an unfilled placeholder.
+
 ## Step 3 — Run
 
 ### stdio (for MCP-host clients like Claude Desktop)
