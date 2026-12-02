@@ -21,6 +21,17 @@ engine (e.g. an open-source sales agent) operated **under this governance layer*
 hash-chained, buyer-pseudonymized ledger whose integrity is verified on startup — so the record
 of *what was offered, committed, and refused* survives inspection.
 
+## Amendments
+
+**A1 (2026-12-02, signed by the owner): public discovery routes are not G5 surfaces.** G5 bounds
+what a *buyer agent* can obtain or do. An unauthenticated route that only publishes
+operator-authored discovery metadata (no buyer data, no pricing, no ad-server state, no audit
+event) is outside the `AllowedSurface` set. It applies to `/.well-known/seller-mcp-capabilities`
+and `/.well-known/adagents.json`. The latter is served only when the operator provides
+`adcp.json`, and carries the publisher's properties and this node's authorization. **G4 still
+binds the operator here:** a GAM network code must never be published as a property identifier
+(for example a `network_id`), because the document is public.
+
 ## What this is NOT
 - It is **not** a consent-propagation framework. No deployed standard for agent-to-agent consent
   exists; the node **defers to TCF/GPP** and, at most, would *declare* a consent requirement — it
