@@ -76,14 +76,24 @@ describe("family entitlement on every family-taking tool", () => {
     }
   }
 
-  it("audits a refused family as a SCOPE_RESOLUTION deny without naming the family", async () => {
+  const familyDenies = async (family_id: string) => {
     const { call, ledger } = await setup();
-    const res = await call("get_forecast", { family_id: NOT_ENTITLED_FAMILY, period: "2026-10" });
+    const res = await call("get_forecast", { family_id, period: "2026-10" });
     const { request_id } = JSON.parse(text(res)) as { request_id: string };
-    const denies = ledger
+    return ledger
       .allEntries()
-      .filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION && e.request_id === request_id && e.payload.outcome === "DENY");
-    expect(denies.map((e) => e.payload)).toEqual([{ outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_not_entitled", family_id: NOT_ENTITLED_FAMILY }]);
+      .filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION && e.request_id === request_id && e.payload.outcome === "DENY")
+      .map((e) => e.payload);
+  };
+
+  it("audits a refused catalog family as family_not_entitled, naming the family", async () => {
+    expect(await familyDenies(NOT_ENTITLED_FAMILY)).toEqual([
+      { outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_not_entitled", family_id: NOT_ENTITLED_FAMILY },
+    ]);
+  });
+
+  it("audits a family outside the catalog as family_unknown, without recording the buyer's id", async () => {
+    expect(await familyDenies("x".repeat(200_000))).toEqual([{ outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_unknown" }]);
   });
 });
 

@@ -87,8 +87,8 @@ describe("Governance Contract — sovereign-governance invariants (drift-proof)"
       const { request_id } = JSON.parse(responseText(res)) as { request_id: string };
       const familyDeny = ledger
         .allEntries()
-        .some((e) => e.event_class === EventClass.SCOPE_RESOLUTION && e.request_id === request_id && e.payload.reason === "family_not_entitled");
-      expect(familyDeny, `${tool} must audit the refusal as family_not_entitled`).toBe(true);
+        .some((e) => e.event_class === EventClass.SCOPE_RESOLUTION && e.request_id === request_id && ["family_not_entitled", "family_unknown"].includes(String(e.payload.reason)));
+      expect(familyDeny, `${tool} must audit the refusal`).toBe(true);
     }
   });
 });
