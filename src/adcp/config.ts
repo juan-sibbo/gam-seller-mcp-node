@@ -28,6 +28,7 @@ const propertySchema = z.strictObject({
 });
 
 const adcpConfigSchema = z.strictObject({
+  _comment: z.string().optional(),
   agent_url: httpsUrl,
   authorized_for: z.string().min(1),
   contact: z.strictObject({
@@ -62,7 +63,8 @@ export function parseAdcpConfig(raw: unknown): AdcpConfig {
     const issues = parsed.error.issues.map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`);
     throw new Error(`[adcp] ${ADCP_CONFIG_FILE} is invalid: ${issues.join("; ")}`);
   }
-  return parsed.data;
+  const { _comment, ...config } = parsed.data;
+  return config;
 }
 
 export interface LoadedAdcpConfig {

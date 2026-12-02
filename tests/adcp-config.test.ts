@@ -1,9 +1,13 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { fileURLToPath } from "url";
 import { ADCP_CONFIG_FILE, loadAdcpConfigFromFile, parseAdcpConfig } from "../src/adcp/config.js";
-import { TEST_ADCP_CONFIG } from "./helpers/adcp-schema.js";
+import { buildAuthoritativeAdagents } from "../src/adcp/adagents.js";
+import { adagentsValidator, TEST_ADCP_CONFIG } from "./helpers/adcp-schema.js";
+
+const validate = adagentsValidator();
 
 const tempDirs: string[] = [];
 
@@ -33,6 +37,24 @@ describe("adcp.json loader", () => {
 
   it("fails closed on malformed JSON", () => {
     expect(() => loadAdcpConfigFromFile(configDirWith("{ not json"))).toThrow(/not valid JSON/);
+  });
+});
+
+describe("bundled adcp.sample.json", () => {
+  const exampleDir = join(fileURLToPath(import.meta.url), "../../config/examples/pilot-publisher");
+  const sample = readFileSync(join(exampleDir, "adcp.sample.json"), "utf-8");
+
+  it("never switches the demo on: the example dir has no adcp.json", () => {
+    expect(loadAdcpConfigFromFile(exampleDir)).toBeUndefined();
+  });
+
+  it("fails closed when copied without filling the placeholders", () => {
+    expect(() => parseAdcpConfig(JSON.parse(sample))).toThrow(/placeholders at: agent_url/);
+  });
+
+  it("yields a schema-valid adagents.json once the placeholders are filled", () => {
+    const config = parseAdcpConfig(JSON.parse(sample.replace(/\[\[[^\]]*\]\]/g, "example.com")));
+    expect(validate(buildAuthoritativeAdagents(config, new Date())).valid).toBe(true);
   });
 });
 
