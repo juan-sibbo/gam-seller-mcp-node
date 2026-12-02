@@ -247,13 +247,13 @@ function buildServer(deps: ServerDeps): McpServer {
     outcome: ToolOutcome;
   }
 
+  // Only a catalog family is recorded: an unknown id is buyer-chosen text of any length.
   function checkFamilyEntitlement(buyer_id: string, family_id: string, surface: AllowedSurface, request_id: string): boolean {
     if (catalog.discover(buyer_id).some((f) => f.family_id === family_id)) return true;
-    ledger.append(
-      EventClass.SCOPE_RESOLUTION,
-      { outcome: "DENY", surface, reason: "family_not_entitled", family_id },
-      { buyer_id, request_id }
-    );
+    const payload = catalog.hasFamily(family_id)
+      ? { outcome: "DENY", surface, reason: "family_not_entitled", family_id }
+      : { outcome: "DENY", surface, reason: "family_unknown" };
+    ledger.append(EventClass.SCOPE_RESOLUTION, payload, { buyer_id, request_id });
     return false;
   }
 
