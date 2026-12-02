@@ -97,9 +97,11 @@ Each request-path gate rejects on failure. One honest caveat to the diagram abov
 The rate-limit stage covers **every** authenticated tool — the read surfaces, `create_intent`,
 and `revoke_intent` — so no authenticated surface bypasses it.
 
-A corrupted or tampered on-disk ledger is **detected on startup** and the node refuses to serve
-(fail-closed on load, plus a chain-integrity verify before the first request) rather than
-resetting to an empty chain.
+A corrupted on-disk ledger, or one edited without recomputing the chain, is **detected on
+startup** and the node refuses to serve (fail-closed on load, plus a chain-integrity verify before
+the first request) rather than resetting to an empty chain. The ledger protects integrity against
+faults and casual edits, not against an operator with write access to the data directory: see
+[What the ledger proves](docs/ARCHITECTURE.md#what-the-ledger-proves-and-what-it-does-not).
 
 `create_intent` runs the same gates and adds one more before it records anything: the buyer's
 `price_ref` must match the family's current firm price, or the request is rejected.
