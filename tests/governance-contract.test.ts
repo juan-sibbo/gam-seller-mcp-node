@@ -65,7 +65,7 @@ describe("Governance Contract — sovereign-governance invariants (drift-proof)"
     );
   });
 
-  it("G6 · Per-buyer catalogs: every buyer tool that takes a family_id refuses a family outside the buyer's catalog", async () => {
+  it("G6 · Per-buyer catalogs: every buyer tool that takes a family input refuses a family outside the buyer's catalog", async () => {
     // Driven by the advertised tool list, so a new family-taking tool is covered without editing
     // this test. If it needs other required arguments, add them here; the call fails until then.
     const OTHER_REQUIRED_ARGS: Record<string, Record<string, unknown>> = {
@@ -75,11 +75,14 @@ describe("Governance Contract — sovereign-governance invariants (drift-proof)"
     };
     const { client, call, ledger } = await setupFamilyServer();
     const { tools } = await client.listTools();
-    const familyTools = tools.filter((t) => "family_id" in (t.inputSchema.properties ?? {})).map((t) => t.name);
-    expect(familyTools).toEqual(expect.arrayContaining(Object.keys(OTHER_REQUIRED_ARGS)));
+    const familyKeys = (t: (typeof tools)[number]) => Object.keys(t.inputSchema.properties ?? {}).filter((k) => /famil/i.test(k));
+    const familyTools = tools.filter((t) => familyKeys(t).length > 0);
+    expect(familyTools.map((t) => t.name)).toEqual(expect.arrayContaining(Object.keys(OTHER_REQUIRED_ARGS)));
 
-    for (const tool of familyTools) {
-      const res = await call(tool, { ...OTHER_REQUIRED_ARGS[tool], family_id: NOT_ENTITLED_FAMILY });
+    for (const t of familyTools) {
+      const tool = t.name;
+      const families = Object.fromEntries(familyKeys(t).map((k) => [k, NOT_ENTITLED_FAMILY]));
+      const res = await call(tool, { ...OTHER_REQUIRED_ARGS[tool], ...families });
       expect(res.isError, `${tool} must refuse a non-entitled family`).toBe(true);
       const { request_id } = JSON.parse(responseText(res)) as { request_id: string };
       const familyDeny = ledger

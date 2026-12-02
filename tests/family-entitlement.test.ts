@@ -96,6 +96,13 @@ describe("family-scope registration check", () => {
     expect(() => assertFamilyScopeDeclared("odd_tool", { period: z.string() }, true)).toThrow(/family scope/);
   });
 
+  for (const key of ["product_family", "family", "families", "Family_ID"]) {
+    it(`refuses a family-like input named ${key}, scoped or not`, () => {
+      expect(() => assertFamilyScopeDeclared("renamed", { [key]: z.string() }, false)).toThrow(/family_id/);
+      expect(() => assertFamilyScopeDeclared("renamed", { family_id: z.string(), [key]: z.string() }, true)).toThrow(/family_id/);
+    });
+  }
+
   it("accepts the two consistent shapes", () => {
     expect(() => assertFamilyScopeDeclared("scoped", { family_id: z.string() }, true)).not.toThrow();
     expect(() => assertFamilyScopeDeclared("unscoped", { period: z.string() }, false)).not.toThrow();
