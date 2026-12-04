@@ -6,8 +6,8 @@ Every buyer request flows through the same pipeline before any domain logic runs
 
 ```
 transport → authenticate → policy decision → rate limit → replay guard → domain logic → response
-                                                   │                              │
-                                                   └────────────► audit ◄─────────┘
+                                 │                                             │
+                                 └──────────────────► audit ◄──────────────────┘
 ```
 
 Two lower-traffic paths run beside it and never inside a buyer request:
