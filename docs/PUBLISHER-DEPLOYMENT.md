@@ -158,7 +158,18 @@ MCP_HTTP_HOST=0.0.0.0    # change only if you're behind a reverse proxy
 MCP_HTTP_PORT=3900
 MCP_DATA_DIR=/var/lib/gam-seller/data   # optional: audit ledger, denylist, anchors, pseudonym keys
 MCP_KEYS_DIR=/var/lib/gam-seller/keys   # optional: persistent RS256 keypair
+MCP_ALLOWED_HOSTS=seller.example.com    # optional: public names a loopback-bound node answers to
 ```
+
+A node bound to `127.0.0.1` answers only to requests whose `Host` names `127.0.0.1`,
+`localhost` or `[::1]`, and refuses any other name with `421`. This stops a web page in your
+browser from reaching the node by rebinding its own DNS name to `127.0.0.1`. If a reverse proxy
+on the same machine forwards the public host name, list that name in `MCP_ALLOWED_HOSTS`. A node
+bound to `0.0.0.0`, as in the Docker recipe, checks the names only when `MCP_ALLOWED_HOSTS` is set.
+
+The RS256 private key and the pseudonym key store are kept at mode `0600`: the node sets it on
+every start, so files written by an older version are tightened too. The Docker image creates
+`data/` and `keys/` with mode `0700`. A name in `MCP_ALLOWED_HOSTS` is matched without its port. Calls to Google (OAuth and the GAM SOAP API) end after 60 s.
 
 Persistence paths resolve relative to the installed module by default (not the launch
 directory), so the node cannot fail open to a fresh empty state if started from elsewhere.

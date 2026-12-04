@@ -1,5 +1,6 @@
 import { createHmac, randomBytes } from "crypto";
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
+import { restrictToOwner } from "../owner-only.js";
 import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
@@ -138,6 +139,7 @@ export class PseudonymService {
     if (!this.persistPath) return;
     try {
       const raw = readFileSync(this.persistPath, "utf-8");
+      restrictToOwner(this.persistPath);
       const parsed = JSON.parse(raw) as { version?: number; keys: Record<string, unknown> };
       const now = Date.now();
       for (const [buyerId, value] of Object.entries(parsed.keys)) {
@@ -169,7 +171,9 @@ export class PseudonymService {
     try {
       mkdirSync(dirname(this.persistPath), { recursive: true });
       const store: KeyStore = { version: 2, keys: Object.fromEntries(this.keys) };
-      writeFileSync(this.persistPath, JSON.stringify(store, null, 2), "utf-8");
+      // Owner-only: these keys turn pseudonyms back into buyers.
+      writeFileSync(this.persistPath, JSON.stringify(store, null, 2), { encoding: "utf-8", mode: 0o600 });
+      restrictToOwner(this.persistPath);
       this.durability.markHealthy();
     } catch (err) {
       // Do NOT swallow: a lost key-store write means a new per-buyer HMAC key vanishes on

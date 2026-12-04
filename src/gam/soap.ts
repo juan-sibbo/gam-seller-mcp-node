@@ -1,4 +1,4 @@
-import type { AccessTokenProvider, FetchLike } from "./auth.js";
+import { GAM_REQUEST_TIMEOUT_MS, withDeadline, type AccessTokenProvider, type FetchLike } from "./auth.js";
 
 // Minimal SOAP client for the Ad Manager API. Google ships no official Node client (the API is
 // SOAP-only; official libraries are Java/PHP/Python/.NET/Ruby), and the node needs exactly two
@@ -42,7 +42,8 @@ export class GamSoapClient {
   constructor(
     private readonly config: GamSoapConfig,
     private readonly tokens: AccessTokenProvider,
-    private readonly fetchImpl: FetchLike = fetch
+    private readonly fetchImpl: FetchLike = fetch,
+    private readonly timeoutMs: number = GAM_REQUEST_TIMEOUT_MS
   ) {}
 
   get networkCode(): string {
@@ -63,16 +64,19 @@ export class GamSoapClient {
       `</soapenv:Envelope>`;
 
     const token = await this.tokens.getAccessToken();
-    const res = await this.fetchImpl(`${GAM_API_BASE}/${this.config.apiVersion}/${service}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "text/xml; charset=utf-8",
-        SOAPAction: '""',
-        Authorization: `Bearer ${token}`,
-      },
-      body: envelope,
+    const { res, text } = await withDeadline(`[gam] ${service}.${method}`, this.timeoutMs, async (signal) => {
+      const res = await this.fetchImpl(`${GAM_API_BASE}/${this.config.apiVersion}/${service}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/xml; charset=utf-8",
+          SOAPAction: '""',
+          Authorization: `Bearer ${token}`,
+        },
+        body: envelope,
+        signal,
+      });
+      return { res, text: await res.text() };
     });
-    const text = await res.text();
     const fault = firstTagText(text, "faultstring");
     if (fault !== undefined) {
       throw new GamApiError(`[gam] ${service}.${method} SOAP fault: ${fault}`);
