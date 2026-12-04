@@ -5,7 +5,7 @@
 Every buyer request flows through the same pipeline before any domain logic runs:
 
 ```
-transport → authenticate → replay guard → policy decision → rate limit → domain logic → response
+transport → authenticate → policy decision → rate limit → replay guard → domain logic → response
                                                    │                              │
                                                    └────────────► audit ◄─────────┘
 ```

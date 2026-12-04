@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — replay per buyer, bounded inputs
+
+### Breaking — operator config that booted before can now stop the boot
+
+Check these files before you upgrade. Each rule fails the boot with a message that names the entry.
+
+- **`catalog.json`**: every `family_id` must be 1-64 letters, digits, `.`, `_` or `-`, starting
+  with a letter or digit. A buyer can only send ids in that format, so a family outside it was
+  unreachable.
+- **`forecast.json`** and **`gam.json` `periods`**: every period must be `YYYY-MM`, `Qn-YYYY` or
+  `YYYY-Qn` with a year from 2000 to 2099.
+- **`forecast.json`**: two seeds for the same family and period are refused, also when they spell
+  the period differently (`Q4-2026` and `2026-Q4`). Before, the last one won silently.
+
+To migrate, rename or remove the entries the boot message names, and restart.
+
+### Changed — for buyer agents
+
+- Replay detection (SEC-GATE-3) runs after authentication, policy and the rate limit, keyed by the
+  authenticated buyer. Another caller cannot spend your `client_request_id`.
+- A call refused before it changed any state gives its `client_request_id` back, so you can retry
+  it with the same value. A call that wrote state keeps the value spent.
+- A repeated `client_request_id` inside the rate window now answers `RATE_LIMITED` rather than
+  `INVALID_REQUEST`.
+- Every string input is bounded in the tool schema, and an out-of-format value is refused before
+  any handler runs. A period is stored and answered in one spelling (`2026-10`, `Q4-2026`), and an
+  `intent_id` is matched regardless of case.
+
 ## [0.11.1] — 2026-09-30 — a node that restarts
 
 ### Fixed — a node that served traffic could not restart (`head_hash_mismatch`)

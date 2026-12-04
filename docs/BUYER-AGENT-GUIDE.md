@@ -273,5 +273,9 @@ await client.callTool({
 });
 ```
 
-A repeated `client_request_id` returns `INVALID_REQUEST`, and so does omitting it. Use a fresh
-value per call; reuse one only when retrying the same logical call.
+Omitting `client_request_id` returns `INVALID_REQUEST`. Use a fresh value for each logical call.
+The node spends the value when the call changes state or succeeds, and a repeat of a spent value
+returns `INVALID_REQUEST`. A call refused before any state change gives the value back, so you can
+retry it with the same value: an invalid argument such as a stale `price_ref`, a family outside
+your grant, a temporary `UNAVAILABLE`, or `RATE_LIMITED`. A call that fails after it changed state
+keeps the value spent, so a retry with it cannot repeat the change.
