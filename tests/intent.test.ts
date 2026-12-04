@@ -41,7 +41,8 @@ interface IntentCtx {
 
 // Build a server wired for intent tests. An optional pricingStore lets a test inject an
 // expired firm price to exercise the fail-closed path.
-async function setupIntentServer(pricingStore?: PricingStore): Promise<IntentCtx> {
+// limiterWindowMs 0 turns the rate limits off, so a replayed id reaches the replay check.
+async function setupIntentServer(pricingStore?: PricingStore, limiterWindowMs?: number): Promise<IntentCtx> {
   const keyPair: KeyPairBundle = await generateDevKeyPair();
   const denylist = createMemoryDenylist();
   const validator = new TokenValidator(keyPair.publicKey, denylist, BUYER_ISS, BUYER_AUD);
@@ -64,6 +65,7 @@ async function setupIntentServer(pricingStore?: PricingStore): Promise<IntentCtx
     replayGuard: new ReplayGuard(),
     requireIdempotencyKey: false, // not exercising SEC-GATE-3 — see idempotency-required.test.ts
     intentStore,
+    ...(limiterWindowMs === undefined ? {} : { intentRateLimiter: new RateLimiter(limiterWindowMs) }),
   });
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -195,6 +197,7 @@ describe("Bloque B — create_intent commitment primitive", () => {
 
   // #4 — a replayed client_request_id is idempotent: it never creates a second intent.
   it("does not create a second intent for a replayed client_request_id", async () => {
+    ctx = await setupIntentServer(undefined, 0);
     const token = await buyerToken(ctx, ENTITLED_BUYER);
     const args = { token, family_id: FAMILY, period: "Q4-2026", price_ref: FIRM_PRICE, client_request_id: "cr-1" };
 

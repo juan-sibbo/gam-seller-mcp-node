@@ -395,7 +395,7 @@ export function loadGamForecastSourceFromFile(
     }
     for (const p of cfg.periods) {
       if (typeof p !== "string" || parsePeriod(p) === null) {
-        throw new Error(`[gam] gam.json: period ${JSON.stringify(p)} is not YYYY-MM, Qn-YYYY or YYYY-Qn.`);
+        throw new Error(`[gam] gam.json: period ${JSON.stringify(p)} is not YYYY-MM, Qn-YYYY or YYYY-Qn with a year from 2000 to 2099.`);
       }
     }
   }

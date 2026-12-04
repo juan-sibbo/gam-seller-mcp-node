@@ -54,6 +54,7 @@ export async function setupFamilyServer(
     forecastRateLimiter: new RateLimiter(0),
     availabilityRateLimiter: new RateLimiter(0),
     intentRateLimiter: new RateLimiter(0),
+    revokeIntentRateLimiter: new RateLimiter(0),
     ledger,
     replayGuard: new ReplayGuard(),
     intentStore,

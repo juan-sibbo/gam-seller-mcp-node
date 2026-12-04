@@ -143,7 +143,14 @@ export class SeededForecastSource implements ForecastSource {
       // A seed outside the buyer-facing period format could never be requested.
       if (parsePeriod(entry.period) === null) {
         throw new Error(
-          `[forecast] forecast.json buckets[${i}]: period ${JSON.stringify(entry.period)} is not YYYY-MM, Qn-YYYY or YYYY-Qn.`
+          `[forecast] forecast.json buckets[${i}]: period ${JSON.stringify(entry.period)} is not YYYY-MM, Qn-YYYY or YYYY-Qn with a year from 2000 to 2099.`
+        );
+      }
+      const key = seedKey(entry.family_id, entry.period);
+      if (seeds.has(key)) {
+        throw new Error(
+          `[forecast] forecast.json buckets[${i}]: duplicate seed for ${entry.family_id} in ` +
+            `${canonicalPeriod(entry.period)}; every spelling of a period names the same period.`
         );
       }
       const hasBucket = entry.bucket !== undefined;
@@ -175,9 +182,9 @@ export class SeededForecastSource implements ForecastSource {
           );
         }
         bucket = bucketForImpressions(entry.avail_impressions, thresholds);
-        units.set(seedKey(entry.family_id, entry.period), entry.avail_impressions);
+        units.set(key, entry.avail_impressions);
       }
-      seeds.set(seedKey(entry.family_id, entry.period), bucket);
+      seeds.set(key, bucket);
     });
     return new SeededForecastSource(seeds, fallback, units);
   }

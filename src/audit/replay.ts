@@ -4,6 +4,8 @@
 //
 // Slots are scoped to the authenticated buyer: the key is (buyer_id, client_request_id), so a
 // caller can only ever consume its own ids. After expiry, the slot is pruned.
+// A claimed slot is released only by a call refused before it changed any state, so the buyer can
+// retry it; a call that wrote state, or failed partway, keeps its slot until the window ends.
 
 export class ReplayGuard {
   private readonly seen: Map<string, number>; // slotKey(buyer_id, client_request_id) → expiresAt (unix ms)
@@ -26,6 +28,11 @@ export class ReplayGuard {
     if (exp !== undefined && now < exp) return false;
     this.seen.set(key, now + this.windowMs);
     return true;
+  }
+
+  // Gives a claimed slot back. Only for a call refused before it changed any state.
+  release(buyer_id: string, client_request_id: string): void {
+    this.seen.delete(slotKey(buyer_id, client_request_id));
   }
 
   // Prune expired entries.

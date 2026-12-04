@@ -16,12 +16,14 @@ function lastDayOfMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
-const MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
-const QUARTER_FIRST_RE = /^Q([1-4])-(\d{4})$/i;
-const YEAR_FIRST_RE = /^(\d{4})-Q([1-4])$/i;
+// Years 2000-2099 only, so every year has four digits and a period stays valid whatever the
+// clock says. No regex flags: PERIOD_RE is published as a JSON Schema pattern, which drops them.
+const MONTH_RE = /^(20\d\d)-(0[1-9]|1[0-2])$/;
+const QUARTER_FIRST_RE = /^[Qq]([1-4])-(20\d\d)$/;
+const YEAR_FIRST_RE = /^(20\d\d)-[Qq]([1-4])$/;
 
 // Every string parsePeriod accepts, and nothing else: the buyer-facing input format for a period.
-export const PERIOD_RE = new RegExp([MONTH_RE, QUARTER_FIRST_RE, YEAR_FIRST_RE].map((re) => re.source).join("|"), "i");
+export const PERIOD_RE = new RegExp([MONTH_RE, QUARTER_FIRST_RE, YEAR_FIRST_RE].map((re) => re.source).join("|"));
 
 // "2026-10" → October 2026; "Q4-2026" (or "2026-Q4") → Oct–Dec 2026. Anything else → null.
 export function parsePeriod(period: string): PeriodRange | null {
