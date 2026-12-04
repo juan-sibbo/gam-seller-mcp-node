@@ -55,7 +55,7 @@ export function httpOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): HttpOp
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`[http] Invalid MCP_HTTP_PORT: ${env.MCP_HTTP_PORT}`);
   }
-  const allowedHosts = (env.MCP_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter((h) => h !== "");
+  const allowedHosts = (env.MCP_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim()).filter((h) => h !== "");
   return { host, port, ...(allowedHosts.length > 0 ? { allowedHosts } : {}) };
 }
 
@@ -69,12 +69,10 @@ const LOOPBACK_HOST_NAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 export function hostGuard(opts: HttpOptions): (hostHeader: string | undefined) => boolean {
   const allowed = opts.allowedHosts ?? [];
   if (!LOOPBACK_HOST_NAMES.has(opts.host) && allowed.length === 0) return () => true;
-  const names = new Set([...LOOPBACK_HOST_NAMES, ...allowed]);
-  return (hostHeader) => {
-    if (hostHeader === undefined) return false;
-    const name = hostHeader.toLowerCase().replace(/:\d+$/, "");
-    return names.has(name);
-  };
+  // Compared by name: the port a client puts in Host depends on the proxy in front of the node.
+  const hostName = (host: string) => host.toLowerCase().replace(/:\d+$/, "");
+  const names = new Set([...LOOPBACK_HOST_NAMES, ...allowed.map(hostName)]);
+  return (hostHeader) => hostHeader !== undefined && names.has(hostName(hostHeader));
 }
 
 interface HttpDeps {

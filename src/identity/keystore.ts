@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { dirname } from "path";
 import { exportJWK, importJWK, type JWK } from "jose";
+import { restrictToOwner } from "../owner-only.js";
 import { generateDevKeyPair, type KeyPairBundle } from "./jwk.js";
 import { keysPath } from "../config/paths.js";
 
@@ -25,6 +26,7 @@ export async function loadOrCreateKeyPair(path = DEV_KEYSTORE_PATH): Promise<Key
   }
 
   if (raw !== undefined) {
+    restrictToOwner(path);
     // Fail-closed: a corrupt key file must NOT be silently replaced — that would
     // rotate the node identity without an operator act (same posture as denylist).
     let privateJwk: JWK;

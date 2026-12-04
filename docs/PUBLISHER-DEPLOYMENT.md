@@ -167,8 +167,9 @@ browser from reaching the node by rebinding its own DNS name to `127.0.0.1`. If 
 on the same machine forwards the public host name, list that name in `MCP_ALLOWED_HOSTS`. A node
 bound to `0.0.0.0`, as in the Docker recipe, checks the names only when `MCP_ALLOWED_HOSTS` is set.
 
-The RS256 private key and the pseudonym key store are written with mode `0600`, and the keys
-directory is created `0700`. Calls to Google (OAuth and the GAM SOAP API) end after 60 s.
+The RS256 private key and the pseudonym key store are kept at mode `0600`: the node sets it on
+every start, so files written by an older version are tightened too. The Docker image creates
+`data/` and `keys/` with mode `0700`. A name in `MCP_ALLOWED_HOSTS` is matched without its port. Calls to Google (OAuth and the GAM SOAP API) end after 60 s.
 
 Persistence paths resolve relative to the installed module by default (not the launch
 directory), so the node cannot fail open to a fresh empty state if started from elsewhere.
