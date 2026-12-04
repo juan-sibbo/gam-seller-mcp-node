@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "crypto";
-import { readFileSync, writeFileSync, mkdirSync } from "fs";
+import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "fs";
 import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
@@ -169,7 +169,10 @@ export class PseudonymService {
     try {
       mkdirSync(dirname(this.persistPath), { recursive: true });
       const store: KeyStore = { version: 2, keys: Object.fromEntries(this.keys) };
-      writeFileSync(this.persistPath, JSON.stringify(store, null, 2), "utf-8");
+      // Owner-only: these keys turn pseudonyms back into buyers. mode applies only when the file
+      // is created, so chmod also tightens a store written by an older version.
+      writeFileSync(this.persistPath, JSON.stringify(store, null, 2), { encoding: "utf-8", mode: 0o600 });
+      chmodSync(this.persistPath, 0o600);
       this.durability.markHealthy();
     } catch (err) {
       // Do NOT swallow: a lost key-store write means a new per-buyer HMAC key vanishes on

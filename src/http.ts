@@ -45,6 +45,8 @@ export function isLoopback(remoteAddress: string): boolean {
 export interface HttpOptions {
   host: string;
   port: number;
+  // Host names, besides loopback ones, that requests may name (MCP_ALLOWED_HOSTS, comma-separated).
+  allowedHosts?: string[];
 }
 
 export function httpOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): HttpOptions {
@@ -53,7 +55,26 @@ export function httpOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): HttpOp
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`[http] Invalid MCP_HTTP_PORT: ${env.MCP_HTTP_PORT}`);
   }
-  return { host, port };
+  const allowedHosts = (env.MCP_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter((h) => h !== "");
+  return { host, port, ...(allowedHosts.length > 0 ? { allowedHosts } : {}) };
+}
+
+const LOOPBACK_HOST_NAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+// DNS-rebinding guard. A page in the operator's browser can rebind its own name to 127.0.0.1 and
+// reach a loopback-bound node from 127.0.0.1, so the socket address proves nothing; the Host header
+// still carries the page's name. A loopback-bound node, or one given MCP_ALLOWED_HOSTS, answers
+// only to loopback names and the allowed ones. A node bound to a public address without the list
+// accepts any name, since only the operator knows the public one.
+export function hostGuard(opts: HttpOptions): (hostHeader: string | undefined) => boolean {
+  const allowed = opts.allowedHosts ?? [];
+  if (!LOOPBACK_HOST_NAMES.has(opts.host) && allowed.length === 0) return () => true;
+  const names = new Set([...LOOPBACK_HOST_NAMES, ...allowed]);
+  return (hostHeader) => {
+    if (hostHeader === undefined) return false;
+    const name = hostHeader.toLowerCase().replace(/:\d+$/, "");
+    return names.has(name);
+  };
 }
 
 interface HttpDeps {
@@ -94,9 +115,14 @@ function jsonRpcError(res: ServerResponse, status: number, code: number, message
 
 export async function startHttpServer(deps: HttpDeps, opts: HttpOptions): Promise<Server> {
   const sessions = new Map<string, StreamableHTTPServerTransport>();
+  const isAllowedHost = hostGuard(opts);
 
   const httpServer = createServer(async (req, res) => {
     try {
+      if (!isAllowedHost(req.headers.host)) {
+        res.writeHead(421).end();
+        return;
+      }
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
       // E-12 trust anchor at its canonical route — public, no auth, no audit event
