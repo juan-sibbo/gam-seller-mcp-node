@@ -23,6 +23,7 @@ const MALFORMED_CALLS: Array<{ label: string; tool: string; args: Record<string,
   { label: "a client_request_id outside the charset", tool: "discover_products", args: { client_request_id: "id with spaces" } },
   { label: "an empty client_request_id", tool: "discover_products", args: { client_request_id: "" } },
   { label: "an intent_id that is not a UUID", tool: "revoke_intent", args: { intent_id: "does-not-exist" } },
+  { label: "a token under the length cap but over it in bytes", tool: "discover_products", args: { token: "é".repeat(8000) } },
 ];
 
 describe("buyer string inputs are bounded at the MCP boundary", () => {
