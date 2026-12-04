@@ -27,6 +27,22 @@ describe("secret files are readable by the node's user only", () => {
     expect(modeOf(path)).toBe(0o600);
   });
 
+  it("an RS256 key left 0644 by an older version is tightened on load", async () => {
+    const path = join(scratch(), "node.private.jwk.json");
+    await loadOrCreateKeyPair(path);
+    chmodSync(path, 0o644);
+    await loadOrCreateKeyPair(path);
+    expect(modeOf(path)).toBe(0o600);
+  });
+
+  it("a pseudonym key store left 0644 by an older version is tightened on load", () => {
+    const path = join(scratch(), "pseudonym-keys.json");
+    writeFileSync(path, JSON.stringify({ version: 2, keys: {} }));
+    chmodSync(path, 0o644);
+    new PseudonymService(path);
+    expect(modeOf(path)).toBe(0o600);
+  });
+
   it("the pseudonym HMAC key store is written 0600, also over an existing 0644 file", () => {
     const path = join(scratch(), "pseudonym-keys.json");
     writeFileSync(path, JSON.stringify({ version: 2, keys: {} }));
@@ -103,6 +119,11 @@ describe("a loopback-bound node answers only to loopback host names", () => {
     for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
       expect(await get(port, HEALTH_PATH, host), host).toBe(200);
     }
+  });
+
+  it("an allowed host listed with a port matches that name", async () => {
+    const port = await start(["Seller.Example.com:443"]);
+    expect(await get(port, HEALTH_PATH, "seller.example.com")).toBe(200);
   });
 
   it("serves a host name the operator allowed", async () => {
