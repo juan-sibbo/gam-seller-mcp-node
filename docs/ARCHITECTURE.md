@@ -5,9 +5,9 @@
 Every buyer request flows through the same pipeline before any domain logic runs:
 
 ```
-transport → replay guard → authenticate → policy decision → rate limit → domain logic → response
-                                                   │                              │
-                                                   └────────────► audit ◄─────────┘
+transport → authenticate → policy decision → rate limit → replay guard → domain logic → response
+                                 │                                             │
+                                 └──────────────────► audit ◄──────────────────┘
 ```
 
 Two lower-traffic paths run beside it and never inside a buyer request:
@@ -100,20 +100,26 @@ flowchart TB
 `discover_products`, `get_forecast`, `create_intent` and `revoke_intent` are all registered through
 one wrapper (`guardedTool` in `server.ts`), so no authenticated surface can skip a gate:
 
-1. **Replay guard (SEC-GATE-3)** — a repeated `client_request_id` is rejected, and (since v0.9.0)
-   a request without one is rejected too. `MCP_REQUIRE_IDEMPOTENCY_KEY=0` is an explicit operator
-   opt-out for legacy clients.
-2. **Authenticate** — a buyer token is **required** on every authenticated surface; there is no
+1. **Input schema** — the MCP SDK refuses a string input outside its format before any gate runs:
+   `token` up to 8 KB, `client_request_id` 1-128 of `A-Z a-z 0-9 . _ : -`, `family_id` 1-64 of
+   `A-Z a-z 0-9 . _ -` (the catalog loader holds `catalog.json` to the same rule), `period`
+   `YYYY-MM` or `Qn-YYYY`, `intent_id` a UUID. Nothing of a refused request reaches the ledger.
+2. **Idempotency key present** — since v0.9.0 a request without a `client_request_id` is rejected.
+   `MCP_REQUIRE_IDEMPOTENCY_KEY=0` is an explicit operator opt-out for legacy clients.
+3. **Authenticate** — a buyer token is **required** on every authenticated surface; there is no
    anonymous path (`require_auth: false` is not supported and refuses to boot). The token is
    validated (RS256 signature → claims with `aud=seller-mcp-node` → revocation denylist) and the
    buyer identity is the token's `sub`. There is no `buyer_id` input, so a buyer can only ever act
    as itself. An invalid or revoked token returns the same generic `AUTH_FAILED` as a policy deny.
-3. **Policy decision** — Default-Deny, in a fixed order: surface denylisted → entitlement exists
+4. **Replay guard (SEC-GATE-3)** — a `client_request_id` the same buyer already used within the
+   window is rejected. Slots are keyed by (buyer, id), so a caller that fails authentication never
+   consumes one and two buyers may use the same id.
+5. **Policy decision** — Default-Deny, in a fixed order: surface denylisted → entitlement exists
    for this buyer (loaded from `entitlements.json`) → covers this surface → scope → phase. Any
    failure denies.
-4. **Rate limit** — checked (and only consumed) after the first gates pass; every authenticated
+6. **Rate limit** — checked (and only consumed) after the first gates pass; every authenticated
    tool has its own limiter.
-5. **Domain logic**
+7. **Domain logic**
    - `discover_products`: the buyer's entitled families, projected field by field (unknown keys
      are dropped), each with its firm list price when one is configured and not expired.
    - `get_forecast`: a Low/Mid/High bucket from the live GAM snapshot (`gam.json`,
@@ -128,8 +134,8 @@ one wrapper (`guardedTool` in `server.ts`), so no authenticated surface can skip
    - **Disclosure gate** — before any response leaves, it is validated against the tool's strict
      schema (`src/policy/disclosure.ts`; errors against the safe error envelope). An undeclared
      field anywhere in the payload withholds the whole response and returns `INTERNAL_ERROR`.
-     The surface denylist (step 3) decides who may call a tool; this decides what it may return.
-6. **Audit** — every meaningful step (auth outcome, scope decision, forecast request, intent
+     The surface denylist (step 5) decides who may call a tool; this decides what it may return.
+8. **Audit** — every meaningful step (auth outcome, scope decision, forecast request, intent
    created/revoked/expired) is appended to the ledger, with the buyer identifier pseudonymized
    first.
 

@@ -11,7 +11,7 @@ import {
   type ForecastThresholds,
 } from "./seeded-source.js";
 import { ForecastUnavailableError, type AvailabilityEstimate, type ForecastSource, type ListedAvailability } from "./source.js";
-import { compareDates, parsePeriod, type DateParts, type PeriodRange } from "./period.js";
+import { canonicalPeriod, compareDates, parsePeriod, type DateParts, type PeriodRange } from "./period.js";
 
 export { parsePeriod, type DateParts, type PeriodRange };
 
@@ -190,7 +190,7 @@ export function viewableAvailable(xml: string): number | null {
 }
 
 function seedKey(family_id: string, period: string): string {
-  return JSON.stringify([family_id, period]);
+  return JSON.stringify([family_id, canonicalPeriod(period) ?? period]);
 }
 
 export class GamForecastSource implements ForecastSource {
@@ -395,7 +395,7 @@ export function loadGamForecastSourceFromFile(
     }
     for (const p of cfg.periods) {
       if (typeof p !== "string" || parsePeriod(p) === null) {
-        throw new Error(`[gam] gam.json: period ${JSON.stringify(p)} is not YYYY-MM or Qn-YYYY.`);
+        throw new Error(`[gam] gam.json: period ${JSON.stringify(p)} is not YYYY-MM, Qn-YYYY or YYYY-Qn with a year from 2000 to 2099.`);
       }
     }
   }

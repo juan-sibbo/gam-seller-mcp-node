@@ -67,6 +67,9 @@ valid DSR contact cannot lawfully respond to GDPR requests.
 `buyer_access` maps buyer IDs to the family IDs they can see. Buyers not listed get an empty
 result (Default-Deny), not an error.
 
+A `family_id` is 1-64 letters, digits, `.`, `_` or `-`, starting with a letter or digit. Buyers can
+only send ids in that format, so the node refuses to boot on a catalog family outside it.
+
 ### `config/entitlements.json` — MCP surface grants
 
 ```json
@@ -117,8 +120,9 @@ A seeded family is served only to buyers whose `catalog.json` `buyer_access` gra
 
 Each entry sets **exactly one** of `avail_impressions` (mapped through `thresholds`:
 `>= high → high`, `>= mid → mid`, else `low`) or a literal `bucket`. An unseeded family/period
-falls through to the synthetic source, so a partial seed still answers every request. A copy-ready
-template lives at [`config/examples/pilot-publisher/forecast.sample.json`](../config/examples/pilot-publisher/forecast.sample.json).
+falls through to the synthetic source, so a partial seed still answers every request. A `period`
+is `YYYY-MM`, `Qn-YYYY` or `YYYY-Qn`, the only formats a buyer can send; any other value stops the
+boot. A copy-ready template lives at [`config/examples/pilot-publisher/forecast.sample.json`](../config/examples/pilot-publisher/forecast.sample.json).
 
 > **Still labeled synthetic.** Seeding makes the numbers realistic, but the node keeps
 > `synthetic: true` on every forecast result — pre-loaded data is not a live avail. Only the live

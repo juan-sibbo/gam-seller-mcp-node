@@ -55,7 +55,8 @@ async function callAuthed(
   return ctx.client.callTool({ name, arguments: { token: await mintToken(ctx.issuer, buyer_id), ...extra } });
 }
 
-async function setupServer(entitlements: EntitlementsConfig = TEST_ENTITLEMENTS_DEMO_CONFIG): Promise<TestContext> {
+// limiterWindowMs 0 turns the rate limit off, so a replayed id reaches the replay check.
+async function setupServer(entitlements: EntitlementsConfig = TEST_ENTITLEMENTS_DEMO_CONFIG, limiterWindowMs?: number): Promise<TestContext> {
   const keyPair: KeyPairBundle = await generateDevKeyPair();
   const denylist = createMemoryDenylist();
   const issuer = new TokenIssuer(keyPair.privateKey);
@@ -70,9 +71,9 @@ async function setupServer(entitlements: EntitlementsConfig = TEST_ENTITLEMENTS_
     wellKnown,
     catalog: new CatalogStore(TEST_CATALOG_CONFIG),
     pricingStore: new PricingStore(TEST_PRICING_CONFIG),
-    rateLimiter: new RateLimiter(),
+    rateLimiter: new RateLimiter(limiterWindowMs),
     forecastEngine: new ForecastEngine(),
-    forecastRateLimiter: new RateLimiter(),
+    forecastRateLimiter: new RateLimiter(limiterWindowMs),
     ledger,
     replayGuard: new ReplayGuard(),
     requireIdempotencyKey: false, // not exercising SEC-GATE-3 — see idempotency-required.test.ts
@@ -187,6 +188,7 @@ describe("server integration — discover_products", () => {
   });
 
   it("SEC-GATE-3: a repeated client_request_id is denied as INVALID_REQUEST with a generic message", async () => {
+    const ctx = await setupServer(undefined, 0);
     const first = await callAuthed(ctx, "discover_products", ENTITLED_BUYER, { client_request_id: "dup-1" });
     expect(first.isError).toBeFalsy();
 
@@ -196,8 +198,8 @@ describe("server integration — discover_products", () => {
     expect(envelope.code).toBe("INVALID_REQUEST");
     expect(envelope.message).not.toMatch(/replay|duplicate|seen/i);
 
-    // The replay must be caught before auth/policy even run for the second call.
-    expect(ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION)).toHaveLength(1);
+    // Policy runs before the replay check, so both calls resolve scope; only the first is served.
+    expect(ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION)).toHaveLength(2);
   });
 
   it("without client_request_id, repeated calls are not deduped (back-compat)", async () => {
@@ -272,7 +274,7 @@ describe("server integration — policy gate on every authenticated surface (#67
     { name: "get_forecast", extra: { family_id: "fam-demo-01", period: "Q4-2026" } },
     { name: "check_availability", extra: { family_id: "fam-demo-01", period: "Q4-2026", impressions: 1000 } },
     { name: "create_intent", extra: { family_id: "fam-demo-01", period: "Q4-2026", price_ref: 1 } },
-    { name: "revoke_intent", extra: { intent_id: "any-id" } },
+    { name: "revoke_intent", extra: { intent_id: "00000000-0000-4000-8000-000000000000" } },
   ];
 
   it("exposes exactly the known tool surface (a new tool must be classified here)", async () => {
@@ -357,7 +359,7 @@ describe("server integration — rate limit on every authenticated surface (C-13
     { name: "get_forecast", extra: { family_id: FAMILY, period: PERIOD } },
     { name: "check_availability", extra: { family_id: FAMILY, period: PERIOD, impressions: 1000 } },
     { name: "create_intent", extra: { family_id: FAMILY, period: PERIOD, price_ref: FIRM_PRICE } },
-    { name: "revoke_intent", extra: { intent_id: "any-id" } },
+    { name: "revoke_intent", extra: { intent_id: "00000000-0000-4000-8000-000000000000" } },
   ];
 
   it("throttles a rapid second call from the same buyer on EVERY authenticated tool", async () => {
@@ -416,6 +418,7 @@ describe("server integration — get_forecast", () => {
   });
 
   it("SEC-GATE-3: a repeated client_request_id is denied as INVALID_REQUEST with a generic message", async () => {
+    const ctx = await setupServer(undefined, 0);
     const first = await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026", client_request_id: "dup-fc-1" });
     expect(first.isError).toBeFalsy();
 
@@ -425,7 +428,7 @@ describe("server integration — get_forecast", () => {
     expect(envelope.code).toBe("INVALID_REQUEST");
     expect(envelope.message).not.toMatch(/replay|duplicate|seen/i);
 
-    // The replay must be caught before auth/policy even run for the second call.
+    // The replayed call never reaches the handler.
     expect(ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.FORECAST_REQUEST)).toHaveLength(1);
   });
 

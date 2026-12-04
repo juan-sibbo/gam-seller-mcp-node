@@ -24,7 +24,7 @@ import { TokenValidator } from "./identity/validator.js";
 import { Denylist, DEV_DENYLIST_PATH } from "./identity/denylist.js";
 import { BUYER_ISS, BUYER_AUD } from "./identity/types.js";
 import { WellKnownService } from "./discovery/well-known.js";
-import { CatalogStore, loadCatalogFromFile } from "./catalog/store.js";
+import { CatalogStore, FAMILY_ID_RE, loadCatalogFromFile } from "./catalog/store.js";
 import { PricingStore, loadPricingFromFile } from "./pricing/store.js";
 import { projectFamily } from "./catalog/projection.js";
 import { IntentStore, type Intent, DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH } from "./intent/store.js";
@@ -34,6 +34,7 @@ import { ForecastEngine } from "./forecast/engine.js";
 import { loadForecastSourceFromFile, SeededForecastSource } from "./forecast/seeded-source.js";
 import { ForecastUnavailableError, GAM_REFRESH_INTERVAL_MS, loadGamForecastSourceFromFile, type GamForecastSource } from "./forecast/gam-source.js";
 import type { ForecastSource } from "./forecast/source.js";
+import { PERIOD_RE, canonicalPeriod } from "./forecast/period.js";
 import { loadDisclosurePolicyFromFile } from "./forecast/disclosure-policy.js";
 import { loadDeploymentConfigFromFile } from "./config/deployment.js";
 import { isDemoMode, demoFallbackFiles, assertOperatorConfigWhenRequired, requiresIdempotencyKey } from "./config/resolve.js";
@@ -64,6 +65,21 @@ const INTENT_SWEEP_INTERVAL_MS = 60_000;
 // access to, and the TTL of the ready-to-use token the node prints on boot in demo mode.
 const DEMO_BUYER_ID = "pilot-buyer-001";
 const DEMO_TOKEN_TTL_SECONDS = 24 * 60 * 60;
+
+// Buyer-supplied strings, bounded so the SDK refuses an oversized or malformed value before any
+// handler runs and nothing of it reaches the ledger. A buyer JWT (RS256, a handful of claims) is
+// under 1 KB; the token cap leaves room for larger claim sets.
+const MAX_TOKEN_LENGTH = 8 * 1024;
+const CLIENT_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+// A JWT is base64url segments joined by dots, all ASCII, so the length cap is also a byte cap.
+const TOKEN_RE = /^[A-Za-z0-9_.-]*$/;
+const TOKEN_INPUT = z.string().max(MAX_TOKEN_LENGTH).regex(TOKEN_RE).optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub.");
+const CLIENT_REQUEST_ID_INPUT = z.string().regex(CLIENT_REQUEST_ID_RE).optional().describe("Idempotency key for replay detection (1-128 of A-Z a-z 0-9 . _ : -) — required on every call unless the operator opted out; fresh value per call");
+const FAMILY_ID_INPUT = z.string().regex(FAMILY_ID_RE).describe("Product family ID from discover_products");
+// Parsed to the canonical spelling here, so the ledger, the intent store and the handoff only ever
+// see one form of a period.
+const PERIOD_INPUT = z.string().regex(PERIOD_RE).transform((period) => canonicalPeriod(period)!).describe("Target period: YYYY-MM, Qn-YYYY or YYYY-Qn, years 2000-2099 (e.g. 2026-10, Q4-2026); every spelling of a period gets the same answer");
+const INTENT_ID_INPUT = z.uuid().transform((id) => id.toLowerCase()).describe("The intent_id returned by create_intent");
 
 interface ServerDeps {
   store: EntitlementStore;
@@ -235,6 +251,13 @@ function buildServer(deps: ServerDeps): McpServer {
   }
 
   type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
+  // A handler's refusal decided before it changed any state. The guard gives the call's
+  // client_request_id back so the buyer can retry it. A handler that has written anything returns a
+  // plain ToolResult, or throws, and the id stays spent.
+  interface Rejection {
+    rejected: ToolResult;
+  }
+  const reject = (result: ToolResult): Rejection => ({ rejected: result });
   interface GuardedContext {
     buyer_id: string;
     request_id: string;
@@ -258,8 +281,11 @@ function buildServer(deps: ServerDeps): McpServer {
   }
 
   // Register an AUTHENTICATED tool behind the uniform security prologue —
-  // replay (SEC-GATE-3) → token auth (Bloque A) → policy (default-deny) → optional per-surface
-  // rate limit → family entitlement (tools taking a family_id) — before the domain handler runs.
+  // idempotency-key presence → token auth (Bloque A) → policy (default-deny) → optional per-surface
+  // rate limit → replay (SEC-GATE-3, scoped to the buyer) → family entitlement (tools taking a
+  // family_id) — before the domain handler runs. The rate limit comes before the replay check, so a
+  // replayed id costs quota and a throttled call does not spend its id. A family refusal or a
+  // handler Rejection gives the id back; nothing else does.
   // This makes the gate STRUCTURAL: an authenticated surface cannot be registered WITHOUT it
   // (there is no raw server.tool path for authed tools), so the README's "adding a new tool cannot
   // bypass this" holds by construction, not convention (#67 / C-02). The rate limiter stays
@@ -276,7 +302,7 @@ function buildServer(deps: ServerDeps): McpServer {
     schema: z.ZodRawShape,
     annotations: ToolAnnotations,
     guard: { surface: AllowedSurface; metricTool: MetricTool; rateLimiter?: RateLimiter; disclosure: Disclosure; family?: FamilyScope },
-    handle: (args: Args, ctx: GuardedContext) => ToolResult | Promise<ToolResult>
+    handle: (args: Args, ctx: GuardedContext) => ToolResult | Rejection | Promise<ToolResult | Rejection>
   ): void {
     assertFamilyScopeDeclared(name, schema, guard.family !== undefined);
     server.tool(name, description, schema, annotations, async (args) => {
@@ -284,21 +310,11 @@ function buildServer(deps: ServerDeps): McpServer {
       const { token, client_request_id } = args as { token?: string; client_request_id?: string };
 
       // SEC-GATE-3 fail-closed posture (#82): when required, an authenticated request MUST carry a
-      // client_request_id — otherwise omitting it would silently bypass replay detection below.
+      // client_request_id — otherwise omitting it would silently bypass replay detection after auth.
       // Generic INVALID_REQUEST (no disclosure of the reason, soap-fault-redaction §2).
       if (requireIdempotencyKey && client_request_id === undefined) {
         recordOutcome(guard.metricTool, ToolOutcome.INVALID_REQUEST);
         return invalidRequestResult(request_id);
-      }
-
-      // Replay first (SEC-GATE-3) — before auth, so a replay never reaches token validation.
-      if (client_request_id !== undefined) {
-        if (replayGuard.isReplay(client_request_id)) {
-          metricsRegistry?.increment("mcp_replay_rejected_total", { tool: guard.metricTool });
-          recordOutcome(guard.metricTool, ToolOutcome.REPLAY_REJECTED);
-          return replayResult(request_id);
-        }
-        replayGuard.record(client_request_id);
       }
 
       // Identity from token.sub, never input (Bloque A: no impersonation surface).
@@ -324,13 +340,26 @@ function buildServer(deps: ServerDeps): McpServer {
         return rateLimitedResult(request_id);
       }
 
+      // Replay (SEC-GATE-3) after auth, so a caller can only ever consume its own buyer's slots.
+      if (client_request_id !== undefined && !replayGuard.claim(buyer_id, client_request_id)) {
+        metricsRegistry?.increment("mcp_replay_rejected_total", { tool: guard.metricTool });
+        recordOutcome(guard.metricTool, ToolOutcome.REPLAY_REJECTED);
+        return replayResult(request_id);
+      }
+      const releaseRequestId = () => {
+        if (client_request_id !== undefined) replayGuard.release(buyer_id, client_request_id);
+      };
+
       // After the rate limit, so a refused family costs the same quota as an unknown one.
       if (guard.family && !checkFamilyEntitlement(buyer_id, (args as { family_id: string }).family_id, guard.surface, request_id)) {
+        releaseRequestId();
         recordOutcome(guard.metricTool, guard.family.outcome);
         return guard.family.unknownFamilyResult(request_id);
       }
 
-      const result = await handle(args as Args, { buyer_id, request_id });
+      const outcome = await handle(args as Args, { buyer_id, request_id });
+      if ("rejected" in outcome) releaseRequestId();
+      const result = "rejected" in outcome ? outcome.rejected : outcome;
       if (!conformsToDisclosure(result, guard.disclosure)) {
         // A handler bug, never buyer-triggerable: surface it to the operator (tool name only, no
         // payload — the payload is exactly what must not travel) and fail closed to the buyer.
@@ -375,8 +404,8 @@ function buildServer(deps: ServerDeps): McpServer {
     "discover_products",
     "Discover coarse product families available to this buyer.",
     {
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Discover Products", readOnlyHint: true, openWorldHint: false },
     { surface: AllowedSurface.PRODUCT_DISCOVERY, metricTool: MetricTool.DISCOVER_PRODUCTS, rateLimiter, disclosure: DiscoverProductsDisclosure },
@@ -431,10 +460,10 @@ function buildServer(deps: ServerDeps): McpServer {
     "get_forecast",
     "Get a coarse availability forecast (Low/Mid/High) for a product family and period. `synthetic` tells whether the bucket comes from a live ad-server forecast.",
     {
-      family_id: z.string().describe("Product family ID from discover_products"),
-      period: z.string().describe("Target period (e.g. Q4-2026, 2026-10)"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      family_id: FAMILY_ID_INPUT,
+      period: PERIOD_INPUT,
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Get Availability Forecast", readOnlyHint: true, openWorldHint: false },
     { surface: AllowedSurface.FORECAST, metricTool: MetricTool.GET_FORECAST, rateLimiter: forecastRateLimiter, disclosure: ForecastDisclosure, family: forecastFamilyScope },
@@ -443,7 +472,7 @@ function buildServer(deps: ServerDeps): McpServer {
       try {
         result = await forecastEngine.forecast(family_id, period);
       } catch (err) {
-        return forecastErrorResult(err, MetricTool.GET_FORECAST, request_id);
+        return reject(forecastErrorResult(err, MetricTool.GET_FORECAST, request_id));
       }
       // FORECAST_REQUEST payload is minimized: bucket + coarse identifiers only
       // (no raw avails — KANON §Logs-y-Audit).
@@ -466,11 +495,11 @@ function buildServer(deps: ServerDeps): McpServer {
     "check_availability",
     "Check whether the publisher can deliver a number of impressions of a product family in a period. Returns available, partial (with the volume it can offer) or unavailable, the viewable share when forecast, and — if the volume does not fit — up to 3 alternative periods or families where it does. Figures are forecast estimates, rounded down (2 significant figures by default), not reservations.",
     {
-      family_id: z.string().describe("Product family ID from discover_products"),
-      period: z.string().describe("Target period (e.g. 2026-10, Q4-2026)"),
+      family_id: FAMILY_ID_INPUT,
+      period: PERIOD_INPUT,
       impressions: z.number().int().positive().max(MAX_REQUESTED_IMPRESSIONS).describe("Impressions the buyer wants to deliver in the period"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Check Availability", readOnlyHint: true, openWorldHint: false },
     { surface: AllowedSurface.FORECAST, metricTool: MetricTool.CHECK_AVAILABILITY, rateLimiter: availabilityRateLimiter, disclosure: CheckAvailabilityDisclosure, family: forecastFamilyScope },
@@ -481,7 +510,7 @@ function buildServer(deps: ServerDeps): McpServer {
         const entitled = new Set(catalog.discover(buyer_id).map((f) => f.family_id));
         result = await forecastEngine.checkAvailability(family_id, period, impressions, entitled);
       } catch (err) {
-        return forecastErrorResult(err, MetricTool.CHECK_AVAILABILITY, request_id);
+        return reject(forecastErrorResult(err, MetricTool.CHECK_AVAILABILITY, request_id));
       }
       // Minimized like FORECAST_REQUEST: status + coarse identifiers, no volumes.
       ledger.append(
@@ -498,18 +527,18 @@ function buildServer(deps: ServerDeps): McpServer {
   // AUTHENTICATED buyer expresses firm intent over a product at its CURRENT firm price,
   // with a TTL. NOT a GAM order nor a real inventory hold (SOFT_LOCK_* deferred to Tier 2)
   // — it is the A′-compatible handoff artifact the classic rails pick up. Zero GAM.
-  // Order mirrors the read tools: replay → token auth → policy → family entitlement → firm-price fail-closed → emit.
+  // Order mirrors the read tools: token auth → policy → rate limit → replay → family entitlement → firm-price fail-closed → emit.
   // Anti-abuse — create_intent is the only write surface, so it throttles per buyer via its
   // own limiter (intentRateLimiter, N=1/T=30s), passed to the guard below.
   guardedTool<{ family_id: string; period: string; price_ref: number; token?: string; client_request_id?: string }>(
     "create_intent",
     "Register a firm buying intent over a product family at its current firm price (soft commitment with TTL). Not a GAM order or inventory hold.",
     {
-      family_id: z.string().describe("Product family ID from discover_products"),
-      period: z.string().describe("Target period (e.g. Q4-2026, 2026-10)"),
+      family_id: FAMILY_ID_INPUT,
+      period: PERIOD_INPUT,
       price_ref: z.number().describe("The firm list price the buyer commits to; must match the family's current firm price"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Create Buying Intent", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     { surface: AllowedSurface.INTENT, metricTool: MetricTool.CREATE_INTENT, rateLimiter: intentRateLimiter, disclosure: CreateIntentDisclosure, family: { unknownFamilyResult: invalidRequestResult, outcome: ToolOutcome.INVALID_REQUEST } },
@@ -521,7 +550,7 @@ function buildServer(deps: ServerDeps): McpServer {
       const price = pricingStore.priceFor(family_id);
       if (!price || price.list_price !== price_ref) {
         recordOutcome(MetricTool.CREATE_INTENT, ToolOutcome.INVALID_REQUEST);
-        return invalidRequestResult(request_id);
+        return reject(invalidRequestResult(request_id));
       }
 
       const intent = intentStore.create({
@@ -585,7 +614,7 @@ function buildServer(deps: ServerDeps): McpServer {
 
   // Revoke one of your OWN active intents (v0.6+ intent lifecycle). Within the already-ratified
   // INTENT surface (write/read-your-own) — revoking is affecting your own state, never another
-  // buyer's. Order: replay → token auth → policy → rate-limit → buyer-scoped revoke → INTENT_REVOKED.
+  // buyer's. Order: token auth → policy → rate-limit → replay → buyer-scoped revoke → INTENT_REVOKED.
   // A revoke that matches nothing (unknown id, another buyer's intent, already terminal, or
   // lapsed) returns the same generic INVALID_REQUEST — the buyer cannot probe others' intents.
   // Anti-abuse (C-13): a revokeIntentRateLimiter IS passed so the rate-limit stage covers EVERY
@@ -596,9 +625,9 @@ function buildServer(deps: ServerDeps): McpServer {
     "revoke_intent",
     "Revoke one of your own active intents by id. Idempotent per client_request_id.",
     {
-      intent_id: z.string().describe("The intent_id returned by create_intent"),
-      token: z.string().optional().describe("Buyer bearer JWT (RS256, aud=seller-mcp-node). Identity is derived from token.sub."),
-      client_request_id: z.string().optional().describe("Idempotency key for replay detection — required on every call unless the operator opted out; fresh value per call"),
+      intent_id: INTENT_ID_INPUT,
+      token: TOKEN_INPUT,
+      client_request_id: CLIENT_REQUEST_ID_INPUT,
     },
     { title: "Revoke Buying Intent", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     { surface: AllowedSurface.INTENT, metricTool: MetricTool.REVOKE_INTENT, rateLimiter: revokeIntentRateLimiter, disclosure: RevokeIntentDisclosure },
@@ -607,7 +636,7 @@ function buildServer(deps: ServerDeps): McpServer {
       const revoked = intentStore.revoke(intent_id, buyer_id);
       if (!revoked) {
         recordOutcome(MetricTool.REVOKE_INTENT, ToolOutcome.INVALID_REQUEST);
-        return invalidRequestResult(request_id);
+        return reject(invalidRequestResult(request_id));
       }
 
       // INTENT_REVOKED — ratified class (event.ts:13). Payload minimized; buyer pseudonymized.

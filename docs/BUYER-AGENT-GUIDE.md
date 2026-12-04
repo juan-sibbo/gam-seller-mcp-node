@@ -273,5 +273,15 @@ await client.callTool({
 });
 ```
 
-A repeated `client_request_id` returns `INVALID_REQUEST`, and so does omitting it. Use a fresh
-value per call; reuse one only when retrying the same logical call.
+Omitting `client_request_id` returns `INVALID_REQUEST`. Use a fresh value for each logical call.
+The node spends the value when the call changes state or succeeds, and a repeat of a spent value
+returns `INVALID_REQUEST`. A call refused before any state change gives the value back, so you can
+retry it with the same value: an invalid argument such as a stale `price_ref`, a family outside
+your grant, a temporary `UNAVAILABLE`, or `RATE_LIMITED`. A call that fails after it changed state
+keeps the value spent, so a retry with it cannot repeat the change.
+
+A retry still counts against the tool's rate limit. `create_intent` allows one call per buyer every
+30 seconds, so a retry after a stale `price_ref` answers `RATE_LIMITED` until the window ends. The
+same holds when you retry a call whose response you lost: inside the window you get
+`RATE_LIMITED`, and after it a spent value returns `INVALID_REQUEST`. Read that `INVALID_REQUEST`
+as "the first call went through", not as a fault in your request.
