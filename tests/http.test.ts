@@ -84,13 +84,14 @@ describe("HTTP transport — E-12 canonical route + MCP endpoint", () => {
   let wellKnown: WellKnownService;
   let keyPair: KeyPairBundle;
   let issuer: TokenIssuer;
+  let deps: Parameters<typeof buildServer>[0];
 
   beforeAll(async () => {
     keyPair = await generateDevKeyPair();
     const denylist = createMemoryDenylist();
     wellKnown = new WellKnownService(keyPair.privateKey, keyPair.publicKey, TEST_DEPLOYMENT_CONFIG);
     issuer = new TokenIssuer(keyPair.privateKey);
-    const deps = {
+    deps = {
       store: new EntitlementStore(TEST_ENTITLEMENTS_DEMO_CONFIG),
       issuer,
       validator: new TokenValidator(keyPair.publicKey, denylist, BUYER_ISS, BUYER_AUD),
@@ -201,6 +202,35 @@ describe("HTTP transport — E-12 canonical route + MCP endpoint", () => {
     expect(denied.isError).toBe(true);
     expect(JSON.parse((denied.content as Array<{ text: string }>)[0].text).code).toBe("AUTH_FAILED");
 
+    await client.close();
+  });
+
+  // A JSON-RPC batch runs every element through the full pipeline, so its length multiplies the
+  // work of one request. SDK 1.32 refuses a batch over 100 messages before dispatching any.
+  it("POST /mcp refuses a JSON-RPC batch over 100 messages and runs none of it", async () => {
+    const transport = new StreamableHTTPClientTransport(new URL(baseUrl + MCP_PATH));
+    const client = new Client({ name: "http-batch-buyer", version: "0.0.1" });
+    await client.connect(transport);
+    const ledgerBefore = deps.ledger.size();
+    const token = (await issuer.issue(ENTITLED_BUYER, BUYER_AUD)).token;
+    const batch = Array.from({ length: 101 }, (_, id) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "discover_products", arguments: { token } },
+    }));
+    const res = await fetch(baseUrl + MCP_PATH, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-session-id": transport.sessionId!,
+        "mcp-protocol-version": transport.protocolVersion ?? "2025-06-18",
+      },
+      body: JSON.stringify(batch),
+    });
+    expect(res.status).toBe(400);
+    expect(deps.ledger.size()).toBe(ledgerBefore);
     await client.close();
   });
 });
