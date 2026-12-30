@@ -93,7 +93,7 @@ describe("family entitlement on every family-taking tool", () => {
   });
 
   it("audits a family outside the catalog as family_unknown, without recording the buyer's id", async () => {
-    expect(await familyDenies("x".repeat(200_000))).toEqual([{ outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_unknown" }]);
+    expect(await familyDenies("no-such-family")).toEqual([{ outcome: "DENY", surface: AllowedSurface.FORECAST, reason: "family_unknown" }]);
   });
 });
 

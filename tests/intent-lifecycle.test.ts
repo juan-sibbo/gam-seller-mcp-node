@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { randomUUID } from "crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { buildServer, sweepExpiredIntents } from "../src/server.js";
@@ -182,13 +183,13 @@ describe("revoke_intent tool", () => {
   });
 
   it("returns INVALID_REQUEST for an unknown intent id", async () => {
-    const res = await ctx.client.callTool({ name: "revoke_intent", arguments: { token: await tokenFor(ctx, BUYER_A), intent_id: "does-not-exist" } });
+    const res = await ctx.client.callTool({ name: "revoke_intent", arguments: { token: await tokenFor(ctx, BUYER_A), intent_id: randomUUID() } });
     expect(res.isError).toBe(true);
     expect(JSON.parse(firstText(res)).code).toBe("INVALID_REQUEST");
   });
 
   it("denies revoke with no token", async () => {
-    const res = await ctx.client.callTool({ name: "revoke_intent", arguments: { intent_id: "whatever" } });
+    const res = await ctx.client.callTool({ name: "revoke_intent", arguments: { intent_id: randomUUID() } });
     expect(res.isError).toBe(true);
     expect(JSON.parse(firstText(res)).code).toBe("AUTH_FAILED");
   });

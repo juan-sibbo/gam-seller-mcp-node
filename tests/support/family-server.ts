@@ -25,7 +25,10 @@ export const BUYER = "test-buyer-001";
 export const ENTITLED_FAMILY = "display-ros";
 export const NOT_ENTITLED_FAMILY = "branded-content";
 
-export async function setupFamilyServer(forecastEngine = new ForecastEngine()) {
+export async function setupFamilyServer(
+  forecastEngine = new ForecastEngine(),
+  overrides: Partial<Parameters<typeof buildServer>[0]> = {}
+) {
   const keyPair = await generateDevKeyPair();
   const issuer = new TokenIssuer(keyPair.privateKey);
   const ledger = createMemoryLedger();
@@ -51,9 +54,11 @@ export async function setupFamilyServer(forecastEngine = new ForecastEngine()) {
     forecastRateLimiter: new RateLimiter(0),
     availabilityRateLimiter: new RateLimiter(0),
     intentRateLimiter: new RateLimiter(0),
+    revokeIntentRateLimiter: new RateLimiter(0),
     ledger,
     replayGuard: new ReplayGuard(),
     intentStore,
+    ...overrides,
   });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-buyer", version: "0.0.1" });
@@ -62,7 +67,7 @@ export async function setupFamilyServer(forecastEngine = new ForecastEngine()) {
   let n = 0;
   const call = (name: string, args: Record<string, unknown>) =>
     client.callTool({ name, arguments: { token, client_request_id: `r-${n++}`, ...args } });
-  return { client, call, ledger, intentStore };
+  return { client, call, ledger: overrides.ledger ?? ledger, intentStore: overrides.intentStore ?? intentStore };
 }
 
 export const responseText = (res: Awaited<ReturnType<Client["callTool"]>>) =>

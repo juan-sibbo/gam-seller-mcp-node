@@ -48,7 +48,8 @@ async function callAuthed(
   return ctx.client.callTool({ name, arguments: { token: await mintToken(ctx.issuer, buyer_id), ...extra } });
 }
 
-async function setupServer(): Promise<TestContext> {
+// limiterWindowMs 0 turns the rate limit off, so a replayed id reaches the replay check.
+async function setupServer(limiterWindowMs?: number): Promise<TestContext> {
   const keyPair: KeyPairBundle = await generateDevKeyPair();
   const denylist = createMemoryDenylist();
   const issuer = new TokenIssuer(keyPair.privateKey);
@@ -63,7 +64,7 @@ async function setupServer(): Promise<TestContext> {
     wellKnown,
     catalog: new CatalogStore(TEST_CATALOG_CONFIG),
     pricingStore: new PricingStore(TEST_PRICING_CONFIG),
-    rateLimiter: new RateLimiter(),
+    rateLimiter: new RateLimiter(limiterWindowMs),
     forecastEngine: new ForecastEngine(),
     forecastRateLimiter: new RateLimiter(),
     ledger: createMemoryLedger(),
@@ -127,6 +128,7 @@ describe("metrics — tool call outcomes", () => {
   });
 
   it("records replay_rejected on a duplicated client_request_id", async () => {
+    ctx = await setupServer(0);
     await callAuthed(ctx, "discover_products", ENTITLED_BUYER, { client_request_id: "dup-metric-1" });
     await callAuthed(ctx, "discover_products", ENTITLED_BUYER, { client_request_id: "dup-metric-1" });
     const text = ctx.metrics.render();

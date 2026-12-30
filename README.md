@@ -63,7 +63,10 @@ Every call flows through the same pipeline before any domain logic runs:
   Buyer request
        │
        ▼
-  [SEC-GATE-3]  Replay detection — deduplicate client_request_id
+  [Schema]      Every string input bounded to its format (token, client_request_id, family_id, period, intent_id)
+       │
+       ▼
+  [Idempotency] client_request_id present (required by default) → else INVALID_REQUEST
        │
        ▼
   [Auth]        RS256 token validation → identity confirmed or AUTH_FAILED
@@ -74,6 +77,9 @@ Every call flows through the same pipeline before any domain logic runs:
        ▼
   [Rate limit]  N=1 / T=30s per buyer_id
        │
+       ▼
+  [SEC-GATE-3]  Replay detection — deduplicate client_request_id per authenticated buyer;
+       │        a call refused before any state change gives its id back
        ▼
   [Family]      family_id outside the buyer's catalog grant → answered as an unknown family
        │
@@ -95,7 +101,10 @@ Each request-path gate rejects on failure. One honest caveat to the diagram abov
 - **`client_request_id`** (the replay-guard deduplication key) is **required by default** on every
   authenticated surface since v0.9.0 — a request without it is rejected, so SEC-GATE-3 cannot be
   bypassed by omission. An operator can explicitly opt out for legacy clients with
-  `MCP_REQUIRE_IDEMPOTENCY_KEY=0`, which reopens that bypass.
+  `MCP_REQUIRE_IDEMPOTENCY_KEY=0`, which reopens that bypass. The presence check runs before auth;
+  the deduplication runs after auth, policy and the rate limit and is scoped to the authenticated
+  buyer, so a caller can only consume its own ids and two buyers may use the same id. A call refused
+  before any state change gives its id back, so the buyer can retry it with the same id.
 
 The rate-limit stage covers **every** authenticated tool — the read surfaces, `create_intent`,
 and `revoke_intent` — so no authenticated surface bypasses it.

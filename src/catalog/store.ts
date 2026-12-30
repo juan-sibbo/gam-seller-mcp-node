@@ -19,10 +19,21 @@ export type MediaChannel = "display" | "video";
 const CHANNELS: ReadonlySet<string> = new Set(["display", "video"]);
 const FORMAT_RE = /^\d+x\d+$/;
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+// The family_id a buyer may send (server.ts tool schemas). The loader holds catalog ids to the same
+// rule, so the input format can never make a configured family unreachable.
+export const FAMILY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export interface MediaKitHint {
   formats: string[];
   channel: MediaChannel;
+}
+
+function validateFamilyId(f: ProductFamily): void {
+  if (typeof f.family_id !== "string" || !FAMILY_ID_RE.test(f.family_id)) {
+    throw new Error(
+      `[catalog] catalog.json family_id ${JSON.stringify(f.family_id)}: use 1-64 letters, digits, ".", "_" or "-", starting with a letter or digit.`
+    );
+  }
 }
 
 // Media-kit fields are buyer-facing, so a malformed value stops the boot instead of travelling.
@@ -52,7 +63,10 @@ export class CatalogStore {
   private readonly buyerAccess: Map<string, ReadonlySet<string>>;
 
   constructor(config: CatalogConfig) {
-    config.families.forEach(validateMediaKit);
+    for (const f of config.families) {
+      validateFamilyId(f);
+      validateMediaKit(f);
+    }
     this.families = new Map(config.families.map((f) => [f.family_id, f]));
     this.buyerAccess = new Map(
       Object.entries(config.buyer_access).map(([buyerId, ids]) => [

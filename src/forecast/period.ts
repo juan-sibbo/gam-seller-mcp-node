@@ -16,16 +16,25 @@ function lastDayOfMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
+// Years 2000-2099 only, so every year has four digits and a period stays valid whatever the
+// clock says. No regex flags: PERIOD_RE is published as a JSON Schema pattern, which drops them.
+const MONTH_RE = /^(20\d\d)-(0[1-9]|1[0-2])$/;
+const QUARTER_FIRST_RE = /^[Qq]([1-4])-(20\d\d)$/;
+const YEAR_FIRST_RE = /^(20\d\d)-[Qq]([1-4])$/;
+
+// Every string parsePeriod accepts, and nothing else: the buyer-facing input format for a period.
+export const PERIOD_RE = new RegExp([MONTH_RE, QUARTER_FIRST_RE, YEAR_FIRST_RE].map((re) => re.source).join("|"));
+
 // "2026-10" → October 2026; "Q4-2026" (or "2026-Q4") → Oct–Dec 2026. Anything else → null.
 export function parsePeriod(period: string): PeriodRange | null {
-  const month = period.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+  const month = period.match(MONTH_RE);
   if (month) {
     const year = Number(month[1]);
     const m = Number(month[2]);
     return { start: { year, month: m, day: 1 }, end: { year, month: m, day: lastDayOfMonth(year, m) } };
   }
-  const quarterFirst = period.match(/^Q([1-4])-(\d{4})$/i);
-  const yearFirst = period.match(/^(\d{4})-Q([1-4])$/i);
+  const quarterFirst = period.match(QUARTER_FIRST_RE);
+  const yearFirst = period.match(YEAR_FIRST_RE);
   if (quarterFirst || yearFirst) {
     const q = Number(quarterFirst ? quarterFirst[1] : yearFirst![2]);
     const year = Number(quarterFirst ? quarterFirst[2] : yearFirst![1]);
@@ -36,6 +45,15 @@ export function parsePeriod(period: string): PeriodRange | null {
     };
   }
   return null;
+}
+
+// The one spelling of a period, so every accepted alias reaches the same data: "2026-10" for a
+// month, "Q4-2026" for a quarter. null for anything parsePeriod refuses.
+export function canonicalPeriod(period: string): string | null {
+  const range = parsePeriod(period);
+  if (range === null) return null;
+  if (MONTH_RE.test(period)) return period;
+  return `Q${(range.start.month + 2) / 3}-${range.start.year}`;
 }
 
 export function compareDates(a: DateParts, b: DateParts): number {
