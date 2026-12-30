@@ -135,7 +135,7 @@ describe("metrics — tool call outcomes", () => {
   });
 
   it("records get_forecast success separately from discover_products", async () => {
-    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "fam-demo-01", period: "Q4-2026" });
+    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026" });
     const text = ctx.metrics.render();
     expect(text).toContain('mcp_tool_calls_total{tool="get_forecast",outcome="success"} 1');
   });
@@ -174,7 +174,7 @@ describe("metrics — exposition format and security invariant", () => {
     // Drive several outcome classes with real buyer identities carried in the tokens.
     await callAuthed(ctx, "discover_products", ENTITLED_BUYER);
     await callAuthed(ctx, "discover_products", UNKNOWN_BUYER);
-    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "fam-demo-01", period: "Q4-2026" });
+    await callAuthed(ctx, "get_forecast", ENTITLED_BUYER, { family_id: "display-ros", period: "Q4-2026" });
     const text = ctx.metrics.render();
     expect(text).not.toContain(ENTITLED_BUYER);
     expect(text).not.toContain(UNKNOWN_BUYER);

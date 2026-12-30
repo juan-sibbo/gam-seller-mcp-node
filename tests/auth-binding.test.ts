@@ -186,7 +186,7 @@ describe("Bloque A — buyer identity binding (get_forecast)", () => {
     const token = await buyerToken(ctx, ENTITLED_BUYER);
     const result = await ctx.client.callTool({
       name: "get_forecast",
-      arguments: { token, family_id: "fam-demo-01", period: "Q4-2026" },
+      arguments: { token, family_id: "display-ros", period: "Q4-2026" },
     });
     expect(result.isError).toBeFalsy();
     const body = JSON.parse(firstText(result));

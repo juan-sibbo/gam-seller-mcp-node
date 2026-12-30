@@ -113,6 +113,8 @@ report export**, not a live API call — so the Low/Mid/High answers reflect rea
 }
 ```
 
+A seeded family is served only to buyers whose `catalog.json` `buyer_access` grants it. A family that is in `forecast.json` but in no grant is unreachable, like a family that does not exist.
+
 Each entry sets **exactly one** of `avail_impressions` (mapped through `thresholds`:
 `>= high → high`, `>= mid → mid`, else `low`) or a literal `bucket`. An unseeded family/period
 falls through to the synthetic source, so a partial seed still answers every request. A copy-ready
@@ -306,6 +308,13 @@ Two deliberate properties:
   or create a GAM order. Delivery is fire-and-forget: a slow or failing forwarder never delays or
   fails the buyer's commit (the audit ledger is the record of record). Delivery outcomes are on the
   `mcp_intent_handoff_total` metric.
+
+At boot the node revokes each active intent whose buyer is no longer granted its family, and prints
+the ids to stderr so you can retract them from the handoff destination. It skips this when the
+catalog is the bundled demo one. It holds the intents of a buyer that is missing from `catalog.json`,
+because that usually means a typo in a buyer key: fix the key, or set `MCP_FORCE_INTENT_RECONCILE=1`
+when removing the buyer was intended. If the ledger cannot persist the revocations, the intents stay
+stored until a later boot.
 
 ## Pilot road-readiness checklist
 
