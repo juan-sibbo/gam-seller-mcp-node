@@ -38,7 +38,8 @@ RUN ln -s /app/dist/admin/cli.js /usr/local/bin/gam-seller-admin \
 # Non-root + persistent state dirs (RS256 keys, ledger/denylist)
 RUN addgroup -S mcp && adduser -S mcp -G mcp \
     && mkdir -p data keys \
-    && chown -R mcp:mcp /app
+    && chown -R mcp:mcp /app \
+    && chmod 700 data keys
 USER mcp
 
 EXPOSE 3900
