@@ -36,7 +36,14 @@ function run(script: string, args: string[]): Promise<Run> {
   });
 }
 
-function startNode(port: number): { child: ChildProcess; exited: Promise<number>; log: () => string } {
+interface SpawnedNode {
+  port: number;
+  child: ChildProcess;
+  exited: Promise<number>;
+  log: () => string;
+}
+
+function startNode(port: number): SpawnedNode {
   let log = "";
   const child = spawn(process.execPath, [...TSX, join(ROOT, "src/server.ts"), "--http"], {
     env: { ...env, MCP_HTTP_PORT: String(port) },
@@ -45,20 +52,28 @@ function startNode(port: number): { child: ChildProcess; exited: Promise<number>
   child.stderr?.on("data", (d) => (log += String(d)));
   running.push(child);
   const exited = new Promise<number>((done) => child.on("exit", (code) => done(code ?? -1)));
-  return { child, exited, log: () => log };
+  return { port, child, exited, log: () => log };
 }
 
-async function waitHealthy(port: number): Promise<void> {
-  for (let i = 0; i < 100; i++) {
+// A cold `tsx` boot takes 2-6 s on an idle suite and was measured at 16 s with the CPU saturated,
+// so the deadline only has to catch a node that never comes up; a node that dies fails at once.
+const BOOT_DEADLINE_MS = 60_000;
+
+async function waitHealthy(node: SpawnedNode): Promise<void> {
+  const deadline = Date.now() + BOOT_DEADLINE_MS;
+  while (Date.now() < deadline) {
+    if (node.child.exitCode !== null) {
+      throw new Error(`node exited with ${node.child.exitCode} before becoming healthy:\n${node.log()}`);
+    }
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`);
+      const res = await fetch(`http://127.0.0.1:${node.port}/health`);
       if (res.ok) return;
     } catch {
       /* not listening yet */
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error("node did not become healthy");
+  throw new Error(`node did not become healthy within ${BOOT_DEADLINE_MS} ms:\n${node.log()}`);
 }
 
 // One audited buyer call (authentication + scope resolution land in the ledger).
@@ -98,7 +113,7 @@ describe("operator commands vs a live node (owner lease, end to end)", () => {
     expect(existsSync(leasePath())).toBe(false);
 
     const node = startNode(PORT);
-    await waitHealthy(PORT);
+    await waitHealthy(node);
     const ledgerBefore = readFileSync(ledgerPath(), "utf-8");
 
     // The reported incident: minting against the live node. Now refused before touching disk.
@@ -130,7 +145,7 @@ describe("operator commands vs a live node (owner lease, end to end)", () => {
     expect(minted.code).toBe(0);
 
     const restarted = startNode(PORT + 2);
-    await waitHealthy(PORT + 2);
+    await waitHealthy(restarted);
     expect(restarted.log()).toMatch(/Ledger integrity verified on startup/);
     expect(issuanceCount()).toBe(2);
 
@@ -141,9 +156,9 @@ describe("operator commands vs a live node (owner lease, end to end)", () => {
     expect(await restarted.exited).toBe(0);
 
     const afterTraffic = startNode(PORT + 3);
-    await waitHealthy(PORT + 3);
+    await waitHealthy(afterTraffic);
     expect(afterTraffic.log()).toMatch(/Ledger integrity verified on startup/);
     afterTraffic.child.kill("SIGTERM");
     expect(await afterTraffic.exited).toBe(0);
-  }, 90_000);
+  }, 5 * BOOT_DEADLINE_MS);
 });
