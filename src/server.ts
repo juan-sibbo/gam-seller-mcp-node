@@ -170,7 +170,7 @@ function buildServer(deps: ServerDeps): McpServer {
   const server = new McpServer({
     name: "gam-seller-mcp-node",
     version: CONTRACT_VERSION,
-  });
+  }, { maxToolInputElements: 16 });
 
   // Derive the buyer identity from a validated buyer token (v0.4 Bloque A — buyer→node
   // identity binding). Returns { buyer_id } (== token.sub) on success, or null on any
