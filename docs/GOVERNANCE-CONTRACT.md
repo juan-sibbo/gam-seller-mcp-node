@@ -18,9 +18,11 @@ engine (e.g. an open-source sales agent) operated **under this governance layer*
 | **G5** | **Closed allowlist, Default-Deny.** The set of authorized surfaces is frozen; anything not explicitly allowed is denied. Adding a surface requires a **signed governance amendment** (and updating the conformance suite). | An identifiable, auditable, bounded surface — exactly what a procurement/liability regime needs from a third party. | `AllowedSurface` ∩ `DeniedSurface` = ∅; the allowed set is frozen in `tests/governance-contract.test.ts`. |
 | **G6** | **Per-buyer catalogs.** *(Signed by the owner, 2026-12-02.)* A buyer can forecast, check availability for, or commit to only the product families the publisher granted it. A family outside its grant gets the same answer as a family that does not exist, and the refusal is audited. | Each buyer sees and binds only the inventory the publisher chose to offer it, and cannot probe which other families exist. | Every authenticated tool registers through `guardedTool` (`src/server.ts`), and a source scan allows only `well_known_capabilities` to register raw. At registration, a tool must take `family_id` if and only if it declares a family scope, and any other input name containing "famil" fails the boot. The guard checks `family_id` against the buyer's catalog grant before the tool runs. The suite calls every advertised tool with an input name matching `/famil/i`, using a family outside the grant, and requires an error and an audited refusal. |
 
-**Auditability underpins all of the above:** every allow/deny decision is appended to a
-hash-chained, buyer-pseudonymized ledger whose integrity is verified on startup — so the record
-of *what was offered, committed, and refused* survives inspection.
+**Auditability underpins all of the above:** authentication, scope and intent decisions are
+appended to a hash-chained, buyer-pseudonymized ledger whose integrity is verified on startup, so
+the publisher keeps an internal record of *what was offered, committed, and refused* that faults
+and casual edits cannot silently alter. It is not proof against the node's operator; see
+[What the ledger proves](ARCHITECTURE.md#what-the-ledger-proves-and-what-it-does-not).
 
 ## What this is NOT
 - It is **not** a consent-propagation framework. No deployed standard for agent-to-agent consent

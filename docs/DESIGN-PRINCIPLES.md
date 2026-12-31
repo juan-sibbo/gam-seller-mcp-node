@@ -25,13 +25,15 @@ details (why exactly something was denied, whether a token was revoked vs. simpl
 stack traces, quota values) never reach the buyer-facing response — they only ever go to the
 audit ledger, which the buyer cannot read.
 
-## Audit first, trust nothing about the operator
+## Audit first
 
-Every allow/deny decision is written to an append-only, hash-chained ledger, and the buyer
-identifier is pseudonymized (HMAC) *before* it's hashed into the chain — so even a full ledger
-dump doesn't expose raw buyer identity, and the chain integrity doesn't depend on that identity
-staying secret. The chain's head hash is periodically anchored outside the ledger file itself, so
-tampering with the file in place is detectable.
+Authentication, scope and intent decisions are written to an append-only, hash-chained ledger, and
+the buyer identifier is pseudonymized (HMAC) *before* it's hashed into the chain — so even a full
+ledger dump doesn't expose raw buyer identity, and the chain integrity doesn't depend on that
+identity staying secret. The chain's head hash is periodically anchored outside the ledger file
+itself, so an in-place edit that doesn't also rewrite the anchor is detectable. The ledger does not
+defend against the operator who runs the node; see
+[What the ledger proves](ARCHITECTURE.md#what-the-ledger-proves-and-what-it-does-not).
 
 ## Privacy by construction, not by policy
 
