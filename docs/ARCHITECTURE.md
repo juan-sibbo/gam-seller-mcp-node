@@ -5,9 +5,9 @@
 Every buyer request flows through the same pipeline before any domain logic runs:
 
 ```
-transport → authenticate → policy decision → rate limit → replay guard → domain logic → response
-                                 │                                             │
-                                 └──────────────────► audit ◄──────────────────┘
+input schema → idempotency key → authenticate → policy → rate limit → replay guard → family entitlement → domain logic → response schema → response
+                                        │                                                                                              │
+                                        └────────────────────────────────────────► audit ◄─────────────────────────────────────────────┘
 ```
 
 Two lower-traffic paths run beside it and never inside a buyer request:
@@ -27,12 +27,13 @@ flowchart TB
         STDIO["server.ts main() — stdio transport"]
     end
 
-    subgraph Core["server.ts buildServer() — 5 MCP tools"]
+    subgraph Core["server.ts buildServer() — 6 MCP tools"]
         T1[well_known_capabilities]
         T2[discover_products]
         T3[get_forecast]
-        T4[create_intent]
-        T5[revoke_intent]
+        T4[check_availability]
+        T5[create_intent]
+        T6[revoke_intent]
     end
 
     subgraph Identity["identity/"]
@@ -77,9 +78,9 @@ flowchart TB
     HTTP -->|GET well-known, public, no auth| WK
 
     T1 --> WK
-    T2 & T3 & T4 & T5 --> VAL --> PE --> RL
+    T2 & T3 & T4 & T5 & T6 --> VAL --> PE --> RL
     RL --> CAT & PR & FC & INT
-    T2 & T3 & T4 & T5 -->|deny| ERR
+    T2 & T3 & T4 & T5 & T6 -->|deny| ERR
     VAL --> DL
     PE --> ENT & PT
 
@@ -97,13 +98,17 @@ flowchart TB
 
 ## Request flow (authenticated tools)
 
-`discover_products`, `get_forecast`, `create_intent` and `revoke_intent` are all registered through
-one wrapper (`guardedTool` in `server.ts`), so no authenticated surface can skip a gate:
+`discover_products`, `get_forecast`, `check_availability`, `create_intent` and `revoke_intent` are
+all registered through one wrapper (`guardedTool` in `server.ts`), so no authenticated surface can
+skip a gate. `well_known_capabilities` is the one public tool and is registered directly.
 
-1. **Input schema** — the MCP SDK refuses a string input outside its format before any gate runs:
-   `token` up to 8 KB, `client_request_id` 1-128 of `A-Z a-z 0-9 . _ : -`, `family_id` 1-64 of
-   `A-Z a-z 0-9 . _ -` (the catalog loader holds `catalog.json` to the same rule), `period`
-   `YYYY-MM` or `Qn-YYYY`, `intent_id` a UUID. Nothing of a refused request reaches the ledger.
+1. **Input schema** — the MCP SDK refuses a call before any gate runs when its input is outside the
+   schema: `token` up to 8 KB, `client_request_id` 1-128 of `A-Z a-z 0-9 . _ : -`, `family_id`
+   1-64 of `A-Z a-z 0-9 . _ -` (the catalog loader holds `catalog.json` to the same rule),
+   `period` `YYYY-MM`, `Qn-YYYY` or `YYYY-Qn`, `intent_id` a UUID. `arguments` may contain at most
+   16 elements (object members and array items, nested included); the SDK enforces that limit
+   before any check, separately from the HTTP body cap of 262144 bytes. Nothing of a refused
+   request reaches the ledger.
 2. **Idempotency key present** — since v0.9.0 a request without a `client_request_id` is rejected.
    `MCP_REQUIRE_IDEMPOTENCY_KEY=0` is an explicit operator opt-out for legacy clients.
 3. **Authenticate** — a buyer token is **required** on every authenticated surface; there is no
@@ -111,33 +116,46 @@ one wrapper (`guardedTool` in `server.ts`), so no authenticated surface can skip
    validated (RS256 signature → claims with `aud=seller-mcp-node` → revocation denylist) and the
    buyer identity is the token's `sub`. There is no `buyer_id` input, so a buyer can only ever act
    as itself. An invalid or revoked token returns the same generic `AUTH_FAILED` as a policy deny.
-4. **Replay guard (SEC-GATE-3)** — a `client_request_id` the same buyer already used within the
-   window is rejected. Slots are keyed by (buyer, id), so a caller that fails authentication never
-   consumes one and two buyers may use the same id.
-5. **Policy decision** — Default-Deny, in a fixed order: surface denylisted → entitlement exists
+4. **Policy decision** — Default-Deny, in a fixed order: surface denylisted → entitlement exists
    for this buyer (loaded from `entitlements.json`) → covers this surface → scope → phase. Any
    failure denies.
-6. **Rate limit** — checked (and only consumed) after the first gates pass; every authenticated
+5. **Rate limit** — checked (and only consumed) after the first gates pass; every authenticated
    tool has its own limiter.
-7. **Domain logic**
+6. **Replay guard (SEC-GATE-3)** — a `client_request_id` the same buyer already used within the
+   window is rejected. Slots are keyed by (buyer, id), so a caller that fails authentication never
+   consumes one and two buyers may use the same id. It runs after the rate limit, so a replayed
+   call costs quota, while a throttled call does not spend its id.
+7. **Family entitlement** — for tools that take `family_id` (`get_forecast`,
+   `check_availability`, `create_intent`), the family must be in the buyer's `catalog.json` grant.
+   A family outside the grant gets the tool's unknown-family answer, so a buyer cannot tell it
+   from a family that does not exist; the refusal is audited as a scope decision, and only a
+   catalog family is recorded with its id. A refused family gives its `client_request_id` back.
+8. **Domain logic**
    - `discover_products`: the buyer's entitled families, projected field by field (unknown keys
      are dropped), each with its firm list price when one is configured and not expired.
    - `get_forecast`: a Low/Mid/High bucket from the live GAM snapshot (`gam.json`,
      `synthetic: false`), from operator-seeded numbers (`forecast.json`) or from the synthetic
      source — both labelled `synthetic: true`. The GAM snapshot is refreshed at boot and every
      30 minutes, outside the buyer request path.
+   - `check_availability`: available, partial (up to `deliverable_up_to`) or unavailable from the
+     same forecast source, with its viewable share when forecast and, when the volume does not
+     fit, up to 3 alternatives where it does; alternatives name only families the buyer is
+     granted.
    - `create_intent`: rejected unless `price_ref` equals the family's current firm price; records
      a buyer-scoped intent whose expiry is capped by the price's `valid_until`. Optionally
      delivered to the publisher's sales rails as a local JSONL drop (`MCP_INTENT_HANDOFF=file`),
      off the request path. Never a GAM order or an inventory hold.
-   - `revoke_intent`: a buyer can withdraw only its own active intents.
-   - **Disclosure gate** — before any response leaves, it is validated against the tool's strict
-     schema (`src/policy/disclosure.ts`; errors against the safe error envelope). An undeclared
-     field anywhere in the payload withholds the whole response and returns `INTERNAL_ERROR`.
-     The surface denylist (step 5) decides who may call a tool; this decides what it may return.
-8. **Audit** — every meaningful step (auth outcome, scope decision, forecast request, intent
-   created/revoked/expired) is appended to the ledger, with the buyer identifier pseudonymized
-   first.
+   - `revoke_intent`: a buyer can withdraw only its own active intents. A create or revoke refused
+     before any state change gives its `client_request_id` back; a handler that wrote state keeps
+     the value spent.
+9. **Response schema** — before any response leaves, it is validated against the tool's strict
+   schema (`src/policy/disclosure.ts`; errors against the safe error envelope). An undeclared
+   field anywhere in the payload withholds the whole response and returns `INTERNAL_ERROR`. The
+   policy decision (step 4) decides who may call a tool; this decides what it may return.
+10. **Audit** — verified authentication outcomes, scope decisions, forecast requests and intent
+    lifecycle decisions (created, revoked, expired) of authenticated buyers are appended to the
+    ledger, with the buyer identifier pseudonymized first. Unverified authentication, replay,
+    rate-limit, price-mismatch and HTTP admission refusals are counted only in metrics.
 
 ## Public discovery path
 
@@ -187,8 +205,10 @@ The external anchor sinks (`MCP_ANCHOR_SINK=tsa|s3`) keep a record outside the o
 reach, but the node does not read it back on startup, so comparing against it is an offline,
 manual check. Reading it back at boot is tracked in [#85](https://github.com/juan-sibbo/gam-seller-mcp-node/issues/85).
 
-Not every refusal is recorded either: authentication, scope and intent outcomes are, but
-replay, rate-limit and price-mismatch refusals are counted only in metrics.
+Not every refusal is recorded either: authentication with a verified identity (allow, or deny for a
+revoked token whose signature verified), scope decisions and intent lifecycle decisions (created,
+revoked, expired) for authenticated buyers are recorded. Unverified authentication attempts,
+replay, rate-limit, price-mismatch and HTTP-transport refusals are counted only in metrics.
 
 ## Configuration
 

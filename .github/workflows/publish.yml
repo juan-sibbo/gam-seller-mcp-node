@@ -9,8 +9,10 @@ name: publish
 # The npm package version comes from package.json (bump it in the release commit — it must
 # equal the tag). server.json's versions are synced from the tag here so they cannot drift.
 #
-# Secrets required:
-#   NPM_TOKEN — a granular npm token with publish rights on gam-seller-mcp-node.
+# Configure npm Trusted Publishing for this workflow with direct npm publish enabled.
+# Use the check_only input with tag "check-only" to test OIDC without a release.
+# An exchange succeeds for a trusted workflow but does not prove direct publish permission.
+# NPM_TOKEN remains an optional fallback for existing installations.
 # The MCP Registry step uses GitHub OIDC (id-token: write) and needs no secret.
 #
 # Re-runnable: if the npm version already exists the npm step is skipped, and the registry step
@@ -25,9 +27,48 @@ on:
       tag:
         description: "Existing release tag to (re)publish, e.g. v0.9.0"
         required: true
+      check_only:
+        description: "Test npm OIDC on main without publishing (use check-only as tag)"
+        type: boolean
+        default: false
 
 jobs:
+  check-npm:
+    if: github.event_name == 'workflow_dispatch' && inputs.check_only && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Check npm trust without distributing a package
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          // No checkout, package scripts, stored credentials or token output.
+          try {
+            const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+            url.searchParams.set('audience', 'npm:registry.npmjs.org');
+            const get = await fetch(url, {
+              headers: { authorization: 'Bearer ' + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
+              redirect: 'error'
+            });
+            if (!get.ok) throw new Error();
+            const { value } = await get.json();
+            if (!value) throw new Error();
+            const exchange = await fetch(
+              'https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/gam-seller-mcp-node',
+              { method: 'POST', headers: { authorization: 'Bearer ' + value }, redirect: 'error' }
+            );
+            if (exchange.status !== 201 || !(await exchange.json()).token) throw new Error();
+            console.log('npm accepted this workflow identity.');
+          } catch {
+            console.error('Unable to verify npm trust. Check package configuration and runner access.');
+            process.exitCode = 1;
+          }
+          JS
+
   publish:
+    if: github.event_name == 'push' || (!inputs.check_only && inputs.tag != 'check-only')
     runs-on: ubuntu-latest
     permissions:
       id-token: write # OIDC → MCP Registry auth + npm provenance
@@ -61,6 +102,10 @@ jobs:
             echo "Tag v$TAG does not match package.json version $PKG" >&2
             exit 1
           fi
+
+      # Node 22 ships npm 10. Trusted Publishing via OIDC needs npm >= 11.5.1.
+      - name: Install npm with trusted publishing support
+        run: npm install --global npm@11.21.3
 
       # Idempotent: a re-run over an already-published version skips npm instead of failing.
       - name: Publish to npm (public, with provenance)

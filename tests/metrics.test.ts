@@ -16,7 +16,7 @@ import { EntitlementStore, TEST_ENTITLEMENTS_DEMO_CONFIG } from "../src/policy/e
 import { RateLimiter } from "../src/rate-limiter/limiter.js";
 import { createMemoryLedger } from "../src/audit/ledger.js";
 import { ReplayGuard } from "../src/audit/replay.js";
-import { MetricsRegistry } from "../src/metrics/registry.js";
+import { MetricsRegistry, HttpRejectReason } from "../src/metrics/registry.js";
 
 // Metrics instrumentation tests over the REAL tool handlers (server.ts) via linked
 // in-memory transports. We inject a fresh MetricsRegistry, exercise each terminal
@@ -160,12 +160,14 @@ describe("metrics — exposition format and security invariant", () => {
       "mcp_auth_failures_total",
       "mcp_rate_limited_total",
       "mcp_replay_rejected_total",
+      "mcp_http_rejected_total",
       "mcp_active_sessions",
       "mcp_audit_ledger_entries_total",
     ]) {
       expect(text).toContain(`# HELP ${name} `);
       expect(text).toContain(`# TYPE ${name} `);
     }
+    expect(text).toContain("# HELP mcp_http_rejected_total Total MCP HTTP requests refused by the node's admission checks, by reason.");
     // Counters typed as counter, gauges as gauge.
     expect(text).toContain("# TYPE mcp_tool_calls_total counter");
     expect(text).toContain("# TYPE mcp_active_sessions gauge");
@@ -180,6 +182,20 @@ describe("metrics — exposition format and security invariant", () => {
     const text = ctx.metrics.render();
     expect(text).not.toContain(ENTITLED_BUYER);
     expect(text).not.toContain(UNKNOWN_BUYER);
+  });
+
+  it("records each HTTP rejection reason as its own single-label series", () => {
+    const reg = new MetricsRegistry();
+    const reasons = Object.values(HttpRejectReason);
+    expect(reasons).toHaveLength(11);
+    for (const reason of reasons) reg.increment("mcp_http_rejected_total", { reason });
+    const lines = reg
+      .render()
+      .split("\n")
+      .filter((line) => line.startsWith("mcp_http_rejected_total{"));
+    expect(lines).toEqual(
+      reasons.map((reason) => `mcp_http_rejected_total{reason="${reason}"} 1`)
+    );
   });
 
   it("throws on an unknown counter or gauge name (fail-loud, no silent drop)", () => {

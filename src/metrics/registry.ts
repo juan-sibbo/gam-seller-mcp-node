@@ -2,7 +2,7 @@
 //
 // Zero external dependencies: the Prometheus text exposition format (0.0.4) is
 // trivial to emit by hand, and adding prom-client as a production dependency for
-// six series is not justified (KISS / YAGNI).
+// a handful of series is not justified (KISS / YAGNI).
 //
 // SECURITY INVARIANT (hard boundary): no label here may ever carry a buyer_id or
 // any buyer-derived value. These counters are aggregate, operator-facing signals;
@@ -41,6 +41,21 @@ export const AuthFailReason = {
   SCOPE_DENIED: "scope_denied",
 } as const;
 export type AuthFailReason = (typeof AuthFailReason)[keyof typeof AuthFailReason];
+
+export const HttpRejectReason = {
+  HOST: "host",
+  ORIGIN: "origin",
+  IP_QUOTA: "ip_quota",
+  GLOBAL_QUOTA: "global_quota",
+  BODY_TOO_LARGE: "body_too_large",
+  PARSE_ERROR: "parse_error",
+  BATCH: "batch",
+  NO_SESSION: "no_session",
+  SESSION_NOT_FOUND: "session_not_found",
+  SESSION_LIMIT: "session_limit",
+  SESSION_IP_LIMIT: "session_ip_limit",
+} as const;
+export type HttpRejectReason = (typeof HttpRejectReason)[keyof typeof HttpRejectReason];
 
 // Outcome of a committed-intent handoff delivery to the publisher's sales rails (see
 // src/intent/handoff.ts). Aggregate-only, no buyer-derived value — same security invariant
@@ -81,6 +96,10 @@ const COUNTERS: Record<string, CounterDef> = {
   mcp_intent_handoff_total: {
     help: "Total committed-intent handoff deliveries to the publisher's sales rails, by outcome.",
     labelKeys: ["outcome"],
+  },
+  mcp_http_rejected_total: {
+    help: "Total MCP HTTP requests refused by the node's admission checks, by reason.",
+    labelKeys: ["reason"],
   },
 };
 

@@ -17,9 +17,13 @@
 
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const MCP_PATH = "/mcp";
+const CLOSE_TIMEOUT_MS = 2_000;
 
 export interface PrivacyPosture {
   end_user_personal_data: "none" | "pseudonymous" | "identified";
@@ -106,6 +110,8 @@ export class SellerMcpBuyerClient {
   private readonly endpoint: URL;
   private readonly defaultToken?: string;
   private connected = false;
+  private transport?: StreamableHTTPClientTransport;
+  private closePromise?: Promise<void>;
 
   constructor(baseUrl: string, info: BuyerClientInfo = {}) {
     this.endpoint = new URL(MCP_PATH, baseUrl.endsWith("/") ? baseUrl : baseUrl + "/");
@@ -118,14 +124,68 @@ export class SellerMcpBuyerClient {
 
   async connect(): Promise<void> {
     if (this.connected) return;
-    await this.client.connect(new StreamableHTTPClientTransport(this.endpoint));
+    const transport = new StreamableHTTPClientTransport(this.endpoint);
+    try {
+      await this.client.connect(transport);
+    } catch (err) {
+      await this.client.close().catch(() => undefined);
+      throw err;
+    }
+    this.transport = transport;
     this.connected = true;
   }
 
-  async close(): Promise<void> {
-    if (!this.connected) return;
-    await this.client.close();
-    this.connected = false;
+  close(): Promise<void> {
+    if (!this.connected) return Promise.resolve();
+    if (this.closePromise) return this.closePromise;
+    const promise = this.performClose().finally(() => {
+      if (this.closePromise === promise) this.closePromise = undefined;
+    });
+    this.closePromise = promise;
+    return promise;
+  }
+
+  private async performClose(): Promise<void> {
+    let failure: unknown;
+    let hasFailure = false;
+    try {
+      if (this.transport) await this.terminateTransport(this.transport);
+    } catch (err) {
+      if (!isIgnorableTerminateError(err)) {
+        hasFailure = true;
+        failure = err;
+      }
+    } finally {
+      await this.cleanupLocal();
+    }
+    if (hasFailure) throw failure;
+  }
+
+  private async terminateTransport(transport: StreamableHTTPClientTransport): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), CLOSE_TIMEOUT_MS);
+    });
+    const termination = transport.terminateSession().then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error })
+    );
+    try {
+      const outcome = await Promise.race([termination, timeout]);
+      if (outcome === "timeout" || outcome.ok) return;
+      throw outcome.error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async cleanupLocal(): Promise<void> {
+    try {
+      await this.client.close();
+    } finally {
+      this.connected = false;
+      this.transport = undefined;
+    }
   }
 
   // Public trust anchor: the RS256-signed capability document, readable before any request.
@@ -196,6 +256,11 @@ export class SellerMcpBuyerClient {
     }
     return text;
   }
+}
+
+function isIgnorableTerminateError(err: unknown): boolean {
+  if (err instanceof StreamableHTTPError) return err.code === 404;
+  return true;
 }
 
 function argsFrom(opts: CallOptions, defaultToken?: string): Record<string, unknown> {

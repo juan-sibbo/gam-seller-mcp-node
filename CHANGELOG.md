@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased — replay per buyer, bounded inputs
+## [0.12.0] — per-buyer replay, granted families, hardening
+
+Consolidates the changes since 0.11.1: replay detection scoped to the
+authenticated buyer, family entitlement enforced on every family-taking tool, stricter input and
+config formats, boot reconciliation of intents on ungranted families, updated MCP SDK, HTTP
+admission limits and session caps, and hardening of secret files and Google calls. No new tools;
+the buyer contract stays `0.2.0`.
 
 ### Breaking — operator config that booted before can now stop the boot
 
@@ -16,17 +22,127 @@ Check these files before you upgrade. Each rule fails the boot with a message th
 
 To migrate, rename or remove the entries the boot message names, and restart.
 
+### Breaking — HTTP clients and proxies
+
+Before upgrading, check these changes against buyer clients, reverse proxies and existing
+deployments:
+
+- **One message per POST.** Send one JSON-RPC message per `POST /mcp`. Any JSON array (empty, one
+  message or many) returns `400` with code `-32600` and nothing is dispatched. A body over `262144`
+  bytes returns `413`; an empty body or invalid JSON returns `400` with `-32700`.
+- **Origin.** A request without `Origin` is accepted. A present `Origin` on `/mcp` (any method) must
+  match one of the exact HTTPS origins in `MCP_ALLOWED_ORIGINS` (comma-separated, empty by default)
+  or the node returns `403`. The node sends no CORS headers.
+- **Quotas.** The node allows 60 POST/min per client IP and 180 POST/min in total, in a fixed window,
+  and returns `429` when either is spent. This is separate from the per-buyer, per-tool limits.
+  Buyers behind one NAT share the per-IP quota. Rejection responses are generic and do not name the
+  limit or its value; wait for the next minute window before retrying.
+- **Sessions.** At most 32 sessions are open at once and `MCP_HTTP_MAX_SESSIONS_PER_IP` (`1`-`32`,
+  default `8`) per IP; opening another returns `503`. A session with no POST for 600 s closes, and an
+  open GET SSE does not keep it alive. An unknown or expired session id now returns `404` with
+  `-32001` (was `400`); the client must run `initialize` again. A client that closes without an HTTP
+  DELETE leaves its session occupied until it expires; in the TypeScript SDK, call
+  `transport.terminateSession()` before `client.close()`. The example buyer client in
+  `examples/buyer-client-ts` now ends its HTTP session in `close()`, so repeated runs do not exhaust
+  the per-IP limit.
+- **Trusted proxy.** `MCP_TRUSTED_PROXY` is one literal IP. Only when the connection comes from that
+  IP does the node take the client IP from the last `X-Forwarded-For` value. Without it, every buyer
+  behind a proxy shares the proxy's IP, and therefore its quota and sessions. Setting
+  `MCP_TRUSTED_PROXY` without `MCP_ALLOWED_HOSTS` stops the boot.
+- **Hosts and the Docker recipe.** A node bound to loopback accepts only loopback names and returns
+  `421` for any other `Host`. Behind a proxy that forwards the public name, list that name in
+  `MCP_ALLOWED_HOSTS` or the proxy's requests fail. The `deploy/` recipe now sets
+  `MCP_ALLOWED_HOSTS` to `DOMAIN` and uses its own Docker network `edge` with a fixed IP for Caddy.
+  To upgrade an existing installation, run `down` without `-v` (which would delete the keys and the
+  audit ledger), then `up -d --build`.
+- **Anchor backend in the Docker recipe.** `deploy/.env.example` used to set
+  `MCP_ANCHOR_SINK=tsa` and now sets `file`. A `deploy/.env` copied from the old template keeps
+  `tsa`, and the node does not boot if the container does not receive `MCP_TSA_URL`.
+  `deploy/docker-compose.prod.yml` passes only `MCP_ANCHOR_SINK`, so adding `MCP_TSA_URL` to
+  `deploy/.env` is not enough. Two options: set `file` and accept a local anchor, which is not
+  independent evidence; or keep `tsa` and add `MCP_TSA_URL` with a second Compose file, as
+  `deploy/README.md` explains. Anyone with a working TSA should keep its configuration and state.
+  The boot failure existed before 0.12.0.
+
 ### Changed — for buyer agents
 
 - Replay detection (SEC-GATE-3) runs after authentication, policy and the rate limit, keyed by the
-  authenticated buyer. Another caller cannot spend your `client_request_id`.
+  authenticated buyer. Another caller cannot spend your `client_request_id`; two buyers may use
+  the same value.
 - A call refused before it changed any state gives its `client_request_id` back, so you can retry
-  it with the same value. A call that wrote state keeps the value spent.
+  it with the same value: an invalid argument such as a stale `price_ref`, a family outside your
+  grant, a temporary `UNAVAILABLE`, or `RATE_LIMITED`. A call that wrote state keeps the value
+  spent, so a retry cannot repeat the change.
+- A retry still counts against the tool's rate limit. `create_intent` allows one call per buyer
+  every 30 seconds, so a retry after a stale `price_ref` answers `RATE_LIMITED` until the window
+  ends; after the window, retrying a spent value returns `INVALID_REQUEST`. That code has several
+  causes (a spent value, a stale or mismatched `price_ref`, an unknown intent), so it does not show
+  that an earlier call had any effect, nor that the publisher received it.
 - A repeated `client_request_id` inside the rate window now answers `RATE_LIMITED` rather than
   `INVALID_REQUEST`.
+- **Family entitlement.** `get_forecast`, `check_availability` and `create_intent` serve only
+  families in the buyer's `catalog.json` grant; a family outside the grant gets the same answer as
+  a family that does not exist, so a buyer cannot probe other families. The refusal is audited, and
+  only a catalog family is recorded with its id. Every authenticated tool registers through
+  `guardedTool`; a family input must be named `family_id` and is required exactly for
+  family-scoped tools, or the boot fails.
 - Every string input is bounded in the tool schema, and an out-of-format value is refused before
-  any handler runs. A period is stored and answered in one spelling (`2026-10`, `Q4-2026`), and an
-  `intent_id` is matched regardless of case.
+  any handler runs: `token` up to 8 KB of base64url characters, `client_request_id` 1-128 of
+  `A-Z a-z 0-9 . _ : -`, `family_id` the 1-64 format above, `period` `YYYY-MM`, `Qn-YYYY` or
+  `YYYY-Qn` (years 2000-2099), `intent_id` a UUID matched case-insensitively. A period is stored and
+  answered in one spelling (`2026-10`, `Q4-2026`), and every source key uses that spelling.
+
+### Changed — operators
+
+- **Family grants and boot reconciliation.** Before upgrading, review `buyer_access` in
+  `catalog.json`: `get_forecast`, `check_availability` and `create_intent` serve only families
+  listed for the buyer, and a missing grant gets the same answer as an unknown family. At boot the
+  node revokes each active intent whose buyer is no longer granted its family, prints the ids to
+  stderr so you can retract them from the handoff destination, and audits each as `INTENT_REVOKED`
+  with reason `family_not_entitled`. It skips this on the bundled demo catalog. It holds the
+  intents of a buyer missing from `catalog.json`, which usually means a typo in a buyer key,
+  unless `MCP_FORCE_INTENT_RECONCILE=1` (`1`, `true` or `yes`) is set. If the ledger cannot persist
+  the revocations, the intents stay stored until a later boot.
+- **Dependencies.** `@modelcontextprotocol/sdk` 1.30.0 → 1.32.3 and `zod` ^4.4.3 → ^4.6.7; the lock
+  file is refreshed. No direct runtime dependency was added or removed. JSON-RPC batches (arrays of
+  any length, including empty or one message) are refused by the node before the SDK, and tool
+  arguments are capped at 16 elements (counted across nested objects and arrays) via
+  `maxToolInputElements`.
+- **Authentication audit.** `BUYER_AUTHENTICATION` is written only for a verified buyer identity
+  (`allow`) or a revoked token whose signature verified (`deny`, without `buyer_id`). A missing,
+  badly signed, expired, wrong-audience or subject-less token does not write to the ledger; it
+  counts in `mcp_auth_failures_total{reason="token_invalid"}`. Whoever counted those events in the
+  ledger must use the metric. Scope decisions and intent decisions (created, revoked, expired) of
+  authenticated buyers remain audited; replay, rate-limit, price-mismatch and HTTP-transport
+  refusals are only in metrics.
+- **HTTP rejection metric.** `mcp_http_rejected_total{reason}` counts MCP requests refused by the
+  node's admission controls before any tool runs, by reason: `host`, `origin`, `ip_quota`,
+  `global_quota`, `body_too_large`, `parse_error`, `batch`, `no_session`, `session_not_found`,
+  `session_limit`, `session_ip_limit`. It is a cumulative counter with no IP, origin, session or
+  buyer label. It does not count malformed URLs, unknown routes, denied `/metrics` requests, errors
+  answered by the MCP SDK or internal errors; bodies refused by Caddy never reach the node. Compute
+  the per-minute rate in Prometheus, for example `rate(mcp_http_rejected_total[5m]) * 60`.
+
+### Hardened
+
+- The RS256 private key and the pseudonym HMAC key store are written with mode `0600` and
+  tightened to `0600` on every load, so files left looser by an older version are fixed too; the
+  key directory is created `0700` and the Docker image creates `data/` and `keys/` with `0700`. A
+  failure to change a mode is reported to stderr, not fatal.
+- OAuth token exchanges and GAM SOAP calls end on a 60 s deadline instead of waiting on a hung
+  endpoint.
+
+### Limits and scope
+
+- No new MCP tools; the buyer contract stays `0.2.0`. Forecasts, list prices and disclosure rules
+  are unchanged.
+- Family entitlement covers the authenticated family-taking tools; `discover_products` continues
+  to list only the buyer's granted families. Intent reconciliation runs at boot, not on catalog
+  changes while the node is running.
+- HTTP quotas, sessions, replay and rate-limit state are in memory per process; the
+  single-instance constraint is unchanged. One IP can hold up to 8 of the 32 sessions, and three
+  IPs can exhaust the 180 POST/min global quota. IPv6 addresses are counted one by one; there is
+  no prefix grouping.
 
 ## [0.11.1] — 2026-09-30 — a node that restarts
 

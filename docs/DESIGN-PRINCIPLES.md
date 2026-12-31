@@ -22,15 +22,20 @@ one, so widening what a buyer sees is always an explicit, reviewable change to
 
 A denied request and a failed authentication return the identical generic error. Internal
 details (why exactly something was denied, whether a token was revoked vs. simply invalid,
-stack traces, quota values) never reach the buyer-facing response — they only ever go to the
-audit ledger, which the buyer cannot read.
+stack traces, quota values) never reach the buyer-facing response. Verified authentication
+outcomes, scope decisions and authenticated intent lifecycle decisions go to the audit ledger,
+which the buyer cannot read; other refusals are aggregated in metrics without buyer identifiers.
 
 ## Audit first
 
-Authentication, scope and intent decisions are written to an append-only, hash-chained ledger, and
+Authentication with a verified identity (allow, or deny for a revoked token whose signature
+checked out), scope decisions and intent decisions that create, revoke or expire an intent for
+authenticated buyers are written to an append-only, hash-chained ledger, and
 the buyer identifier is pseudonymized (HMAC) *before* it's hashed into the chain — so even a full
 ledger dump doesn't expose raw buyer identity, and the chain integrity doesn't depend on that
-identity staying secret. The chain's head hash is periodically anchored outside the ledger file
+identity staying secret. Unverified authentication attempts, replay, rate-limit, price-mismatch
+and HTTP-admission refusals are counted only in aggregate metrics. The chain's head hash is
+periodically anchored outside the ledger file
 itself, so an in-place edit that doesn't also rewrite the anchor is detectable. The ledger does not
 defend against the operator who runs the node; see
 [What the ledger proves](ARCHITECTURE.md#what-the-ledger-proves-and-what-it-does-not).

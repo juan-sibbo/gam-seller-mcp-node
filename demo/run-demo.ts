@@ -1,6 +1,6 @@
 // Buyer-agent walkthrough over the REAL MCP tool surface.
 //
-// This drives the five native tools through the official MCP client and an in-process linked
+// This drives five of the six tools through the official MCP client and an in-process linked
 // transport (no port, no subprocess) — so what you see is exactly what a buyer agent hits over
 // the protocol, refusals included. Data is 100% synthetic (the bundled pilot config); nothing
 // touches an ad server.
@@ -9,7 +9,7 @@
 //
 // The point of the demo is not just the happy path (discover → forecast → intent → revoke); it
 // is the GOVERNED REFUSALS at the end — the node saying "no" by design (fail-closed auth,
-// Default-Deny, fail-closed pricing) — and the audit trail that records every allow AND deny.
+// Default-Deny, fail-closed pricing) — and the audit trail of authenticated decisions.
 
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -198,15 +198,15 @@ async function main(): Promise<void> {
   });
   line(`⛔ create_intent with a mismatched price   → ${refusal(stalePrice)}  (fail-closed pricing; identical envelope for a stale price — the real price never leaks)`);
 
-  // ── 7 · Audit trail — every allow AND deny is on the hash-chained ledger ──────────────────
-  section("7 · Audit trail — allows and denies alike, hash-chained and verifiable");
+  // ── 7 · Audit trail — the call without a token is rejected before the ledger ──────────────────
+  section("7 · Audit trail — authenticated decisions (no ledger entry for the missing token)");
   const replay = ledger.replayVerify();
   block(`${ledger.size()} events recorded this session (buyer_id is HMAC-pseudonymized, never raw):`,
     ledger.allEntries().map((e) => ({ seq: e.seq, event: e.event_class, buyer: e.buyer_id })));
   block("Chain integrity:", { chain_valid: replay.valid, head_hash: ledger.headHash().slice(0, 16) + "…" });
   line("Tampering with any event breaks the chain — and replayVerify() detects it.");
 
-  section("Done — 5 native tools exercised, 3 refusals demonstrated, chain verified");
+  section("Done — 5 of 6 tools exercised, 3 refusals demonstrated, chain verified");
   process.stdout.write("\n");
 
   await client.close();
