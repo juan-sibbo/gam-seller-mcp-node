@@ -75,15 +75,28 @@ only send ids in that format, so the node refuses to boot on a catalog family ou
 ```json
 {
   "entitlements": [
-    { "buyer_id": "wemass-buyer-001", "surface": "PRODUCT_DISCOVERY", "scope": "read" },
-    { "buyer_id": "wemass-buyer-001", "surface": "FORECAST",           "scope": "read" },
-    { "buyer_id": "agency-buyer-002", "surface": "PRODUCT_DISCOVERY",  "scope": "read" }
+    {
+      "buyer_id": "wemass-buyer-001",
+      "surfaces": ["product_discovery", "forecast", "intent"],
+      "scopes": ["gam.readonly"],
+      "phase": "phase-1-readonly"
+    },
+    {
+      "buyer_id": "agency-buyer-002",
+      "surfaces": ["product_discovery"],
+      "scopes": ["gam.readonly"],
+      "phase": "phase-1-readonly"
+    }
   ]
 }
 ```
 
-A buyer must have a `PRODUCT_DISCOVERY` entitlement to call `discover_products`, and a `FORECAST`
-entitlement to call `get_forecast`. Missing either returns `AUTH_FAILED`.
+Each buyer has one entry: `surfaces` lists the surfaces it may call. `product_discovery` covers
+`discover_products`; `forecast` covers `get_forecast` and `check_availability`; `intent` covers
+`create_intent` and `revoke_intent`. `well_known_capabilities` is public and needs no entitlement.
+Missing a surface returns `AUTH_FAILED`. Keep one entry per buyer: a repeated `buyer_id` replaces
+the earlier entry, so its surfaces are not added. `scopes` must include `gam.readonly` and `phase`
+must match the node's phase (`phase-1-readonly`).
 
 ### `config/pricing.json` — firm list prices (optional)
 
@@ -165,6 +178,9 @@ MCP_HTTP_PORT=3900
 MCP_DATA_DIR=/var/lib/gam-seller/data   # optional: audit ledger, denylist, anchors, pseudonym keys
 MCP_KEYS_DIR=/var/lib/gam-seller/keys   # optional: persistent RS256 keypair
 MCP_ALLOWED_HOSTS=seller.example.com    # optional: public names a loopback-bound node answers to
+MCP_ALLOWED_ORIGINS=https://agent.example   # optional: exact HTTPS origins accepted on /mcp; empty accepts requests without Origin only
+MCP_TRUSTED_PROXY=10.0.0.2              # optional: one literal proxy IP allowed to supply X-Forwarded-For
+MCP_HTTP_MAX_SESSIONS_PER_IP=8          # optional: 1-32 sessions per client IP
 ```
 
 A node bound to `127.0.0.1` answers only to requests whose `Host` names `127.0.0.1`,
@@ -172,6 +188,34 @@ A node bound to `127.0.0.1` answers only to requests whose `Host` names `127.0.0
 browser from reaching the node by rebinding its own DNS name to `127.0.0.1`. If a reverse proxy
 on the same machine forwards the public host name, list that name in `MCP_ALLOWED_HOSTS`. A node
 bound to `0.0.0.0`, as in the Docker recipe, checks the names only when `MCP_ALLOWED_HOSTS` is set.
+
+`MCP_TRUSTED_PROXY` names one literal IP. Only when a connection comes from that IP does the node
+read the client IP from the last value of `X-Forwarded-For`. Without it, every buyer behind a proxy
+shares the proxy's IP, and therefore its quotas and sessions. Setting `MCP_TRUSTED_PROXY` without
+`MCP_ALLOWED_HOSTS` refuses to start. An absent `Origin` header is accepted; a present `Origin` on
+`/mcp` (any method) must match one of the comma-separated HTTPS origins in `MCP_ALLOWED_ORIGINS`
+(empty by default), or the node returns `403`. The node sends no CORS headers.
+
+`POST /mcp` takes one JSON-RPC message and at most 262144 bytes of body. The node allows 60 POST/min
+per client IP (shared by buyers behind one NAT) and 180 POST/min in total, in a fixed window; these
+are separate from the per-buyer, per-tool limits. It allows 32 concurrent sessions in total and
+`MCP_HTTP_MAX_SESSIONS_PER_IP` (1-32, default 8) per IP. A session without a POST for 600 s closes;
+an open GET SSE does not keep it alive. Refusal responses are generic and do not name the limit or
+its value. `/health` and the well-known document do not consume quota or check `Origin`, but they
+do check `Host`. IPv6 addresses are counted individually, with no prefix grouping.
+
+| Condition | Response |
+| --- | --- |
+| JSON-RPC array (empty, one message or many) | `400`, code `-32600`; nothing is dispatched |
+| Empty body or invalid JSON | `400`, code `-32700` |
+| `Origin` present and not in `MCP_ALLOWED_ORIGINS` | `403` |
+| Unknown or expired session id | `404`, code `-32001`; the client must send `initialize` again |
+| Body over 262144 bytes | `413` |
+| Per-IP or global POST quota spent | `429` |
+| Session limit reached | `503` |
+
+A client that closes without sending HTTP DELETE leaves its session occupied until it expires; in
+the TypeScript SDK, call `transport.terminateSession()` before `client.close()`.
 
 The RS256 private key and the pseudonym key store are kept at mode `0600`: the node sets it on
 every start, so files written by an older version are tightened too. The Docker image creates
@@ -218,7 +262,7 @@ Expected probe output:
 ```
 1. GET well-known trust anchor …
   OK  status 200
-  OK  Cache-Control present ('max-age=3600')
+  OK  Cache-Control present ('max-age=840')
   OK  body is JWS compact (3 dot-separated parts)
 ...
 === PROBE PASSED: all assertions green ===
@@ -232,7 +276,7 @@ version and an aggregate durability signal — never buyer data or counts.
 
 ```bash
 curl http://127.0.0.1:3900/health
-# {"status":"ok","version":"0.8.0","persistence_healthy":true}
+# {"status":"ok","version":"0.12.0","persistence_healthy":true}
 ```
 
 It always returns `200` while the process can answer (liveness). Watch the body:
@@ -240,8 +284,18 @@ It always returns `200` while the process can answer (liveness). Watch the body:
 failed — the node is still serving, but audit durability is at risk. **Alert on it** (and check
 disk / the `MCP_DATA_DIR` volume); it is not a reason to drop traffic.
 
-**`GET /metrics`** — Prometheus exposition, **loopback-only** (403 off-host) and only present
-when metrics are enabled. Scrape it from a local agent; never expose it off-host.
+**`GET /metrics`** — Prometheus exposition, **loopback-only** and only present when metrics are
+enabled. It returns `403` if the request does not come from loopback or carries `Forwarded` or any
+`X-Forwarded-*` header. A proxy on the same machine that does not add those headers is not detected,
+so block `/metrics` in the proxy; scrape it from a local agent and never expose it off-host.
+
+`mcp_http_rejected_total{reason}` counts MCP requests refused by the node's admission controls before
+any tool runs, by reason: `host`, `origin`, `ip_quota`, `global_quota`, `body_too_large`,
+`parse_error`, `batch`, `no_session`, `session_not_found`, `session_limit`, `session_ip_limit`. It
+is a cumulative counter with no IP, origin, session or buyer label. It does not count malformed
+URLs, unknown routes, denied `/metrics` requests, errors answered by the MCP SDK or internal
+errors; bodies refused by Caddy never reach the node. Compute the per-minute rate in Prometheus,
+for example `rate(mcp_http_rejected_total[5m]) * 60`.
 
 ## Rotating keys
 
@@ -341,10 +395,14 @@ connection:
 MCP_CONFIG_DIR=/etc/gam-seller/config    # your real deployment/catalog/entitlements/pricing(+forecast).json
 MCP_REQUIRE_OPERATOR_CONFIG=1            # refuse to boot on the bundled demo example (no accidental demo in prod)
 # MCP_REQUIRE_IDEMPOTENCY_KEY=0          # default: required. Set 0 ONLY for legacy clients — reopens the replay bypass (#82)
-MCP_ANCHOR_SINK=tsa                      # anchor the audit head-hash to an RFC 3161 timestamp authority (third-party tamper-evidence)
+MCP_ANCHOR_SINK=file                     # local anchor for the rehearsal
 MCP_INTENT_HANDOFF=file                  # close the handoff loop to your sales rails
 ```
 
+- The local anchor shares the host with the ledger. For independent timestamping, set
+  `MCP_ANCHOR_SINK=tsa` and provide `MCP_TSA_URL` to the node. If an existing deployment
+  uses a TSA, preserve its configuration and state. For Compose, follow the
+  [overlay instructions](../deploy/README.md).
 - Put the HTTP transport behind a reverse proxy that terminates **TLS** (the node speaks plaintext
   HTTP on loopback by design — issue #86).
 - Mint buyer tokens with `gam-seller-admin issue-token <buyer_id>` (node stopped; in Docker, see
@@ -426,7 +484,8 @@ positive integers. An optional `node_id_prefix` must be a DNS-safe slug.
 
 **All buyers get AUTH_FAILED**
 Check `config/entitlements.json` — the buyer must have an entry for the surface they're calling
-(`PRODUCT_DISCOVERY` for `discover_products`, `FORECAST` for `get_forecast`).
+(`product_discovery` for `discover_products`, `forecast` for `get_forecast` and
+`check_availability`, `intent` for `create_intent` and `revoke_intent`).
 
 **discover_products returns an empty families array**
 The buyer is entitled to the surface but has no families in `config/catalog.json`'s `buyer_access`

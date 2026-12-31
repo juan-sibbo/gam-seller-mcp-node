@@ -11,9 +11,19 @@
 {$DOMAIN} {
 	encode gzip
 
+	# Cap request bodies on /mcp (matches the node's 262144-byte limit).
+	@mcp path /mcp
+	request_body @mcp {
+		max_size 262144
+	}
+
 	# Never expose operator metrics off-host — not even through the proxy.
 	@metrics path /metrics
 	respond @metrics 404
+
+	# Do not declare trusted_proxies. Caddy then discards any X-Forwarded-For sent by the client
+	# and sets the real connecting IP, which the node accepts from MCP_TRUSTED_PROXY only.
+	# Warning: if you put a CDN in front, the IP the node sees is the CDN's, not the buyer's.
 
 	# /mcp (StreamableHTTP), /.well-known/seller-mcp-capabilities, and /health all live here.
 	reverse_proxy seller-mcp-node:3900

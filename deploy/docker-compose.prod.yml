@@ -22,12 +22,18 @@ services:
       MCP_ANCHOR_SINK: "${MCP_ANCHOR_SINK:-file}"   # "tsa" / "s3" for third-party WORM tamper-evidence
       MCP_INTENT_HANDOFF: "file"             # close the handoff loop (JSONL drop on the data volume)
       MCP_INTENT_HANDOFF_FILE: "/app/data/intent-handoff.jsonl"
+      MCP_ALLOWED_HOSTS: "${DOMAIN:?set DOMAIN in deploy/.env}"
+      MCP_TRUSTED_PROXY: "${MCP_TRUSTED_PROXY:-172.30.53.2}"
+      MCP_ALLOWED_ORIGINS: "${MCP_ALLOWED_ORIGINS:-}"
+      MCP_HTTP_MAX_SESSIONS_PER_IP: "${MCP_HTTP_MAX_SESSIONS_PER_IP:-8}"
     volumes:
       - mcp-keys:/app/keys
       - mcp-data:/app/data
       - "${CONFIG_DIR:-./config}:/app/config:ro"   # your real operator config
     expose:
       - "3900"                               # internal only — never mapped to the host
+    networks:
+      - edge
     restart: unless-stopped
 
   caddy:
@@ -43,6 +49,9 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+    networks:
+      edge:
+        ipv4_address: "${MCP_TRUSTED_PROXY:-172.30.53.2}"
     restart: unless-stopped
 
 volumes:
@@ -50,3 +59,14 @@ volumes:
   mcp-data:
   caddy-data:
   caddy-config:
+
+networks:
+  edge:
+    driver: bridge
+    # Not internal: Caddy needs outbound for ACME and the node needs outbound for GAM/TSA.
+    ipam:
+      config:
+        - subnet: "${MCP_PROXY_SUBNET:-172.30.53.0/28}"
+          # seller-mcp-node starts before Caddy and gets a dynamic IP. Dynamic addresses live in
+          # the upper half so the node can never be assigned Caddy's fixed IP.
+          ip_range: "${MCP_PROXY_DYNAMIC_RANGE:-172.30.53.8/29}"

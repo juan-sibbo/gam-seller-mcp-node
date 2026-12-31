@@ -178,7 +178,8 @@ function buildServer(deps: ServerDeps): McpServer {
   // its token, so a caller can never act as another buyer (the pre-v0.4 impersonation
   // hole). No token → no derivable identity → deny (require_auth posture, A3).
   // Revocation or invalid token → AUTH_FAILED (soap-fault-redaction-signoff §4 Option A).
-  // Emits BUYER_AUTHENTICATION (decision-package Bloque 2 §2.4) — the ledger pseudonymizes buyer_id.
+  // Emits BUYER_AUTHENTICATION only for a verified buyer identity (allow) or a revoked jti
+  // (deny, no buyer_id); unverified junk never reaches the ledger. The ledger pseudonymizes buyer_id.
   async function authenticate(
     token: string | undefined,
     surface: AllowedSurface,
@@ -186,16 +187,16 @@ function buildServer(deps: ServerDeps): McpServer {
   ): Promise<{ buyer_id: string } | null> {
     if (!token) return null;
     const validation = await validator.validate(token);
-    // On a denylist/invalid-audience deny we may have no claims — the auth event then
-    // carries no buyer_id (ledger.append drops a falsy buyer_id). Never trust input for it.
-    const buyer_id = validation.claims?.sub ?? "";
-    ledger.append(
-      EventClass.BUYER_AUTHENTICATION,
-      { outcome: validation.valid ? "allow" : "deny", surface },
-      { buyer_id, request_id }
-    );
-    if (!validation.valid || buyer_id === "") return null;
-    return { buyer_id };
+    if (validation.valid) {
+      const buyer_id = validation.claims?.sub ?? "";
+      if (buyer_id === "") return null;
+      ledger.append(EventClass.BUYER_AUTHENTICATION, { outcome: "allow", surface }, { buyer_id, request_id });
+      return { buyer_id };
+    }
+    if (validation.error === "jti_revoked") {
+      ledger.append(EventClass.BUYER_AUTHENTICATION, { outcome: "deny", surface }, { buyer_id: "", request_id });
+    }
+    return null;
   }
 
   // Run the Policy Engine and audit the decision.
