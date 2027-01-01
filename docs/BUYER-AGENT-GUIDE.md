@@ -172,7 +172,13 @@ the family is, as in a media kit. Each appears only when the publisher has descr
 `bucket` is one of `"low"`, `"mid"`, or `"high"`. `synthetic: false` means the bucket comes from
 the publisher's live Google Ad Manager forecast (refreshed every 30 minutes); `synthetic: true`
 means it is generated or pre-loaded data, not a live read. A publisher on live GAM answers only the
-families and periods it has mapped: anything else returns `NOT_FOUND`.
+families and periods it has mapped: anything else returns `NOT_FOUND`. So does a period that is over
+in the publisher's ad-server time zone, which the node does not tell you: near the end of a month or
+quarter, ask for the next one. Retrying a closed period does not help. The dates in this guide are
+illustrative; use periods that are open when you ask.
+
+With `synthetic: true`, a period that is already over may still get an answer. Do not treat it as an
+offer.
 
 ### `check_availability`
 
@@ -205,6 +211,13 @@ volume when the publisher's ad server forecasts it (else `null`). When your volu
 `alternatives` lists up to 3 places where it does — other periods of the same family first, then
 other families you have access to; it is empty when your request fits. `as_of` is when the
 forecast was taken; `synthetic` works as in `get_forecast`.
+
+**A period that has already started** is only partly covered: with `synthetic: false`, the figure runs
+from about the time of the forecast to the end of the period, not from its first day. `as_of` is when
+the node received the forecast, not the exact start of that coverage.
+
+**Do not add figures together.** A quarter contains its months, families can share inventory, and each
+alternative is a separate forecast. No figure reserves inventory.
 
 ### `create_intent`
 

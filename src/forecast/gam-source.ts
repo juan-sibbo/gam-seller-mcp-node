@@ -11,9 +11,18 @@ import {
   type ForecastThresholds,
 } from "./seeded-source.js";
 import { ForecastUnavailableError, type AvailabilityEstimate, type ForecastSource, type ListedAvailability } from "./source.js";
-import { canonicalPeriod, compareDates, parsePeriod, type DateParts, type PeriodRange } from "./period.js";
+import {
+  canonicalPeriod,
+  compareDates,
+  parsePeriod,
+  periodEndExclusiveMs,
+  periodStartMs,
+  todayIn,
+  type DateParts,
+  type PeriodRange,
+} from "./period.js";
 
-export { parsePeriod, type DateParts, type PeriodRange };
+export { parsePeriod, todayIn, type DateParts, type PeriodRange };
 
 export { ForecastUnavailableError };
 
@@ -23,6 +32,8 @@ export { ForecastUnavailableError };
 // every FORECAST_TTL_SECONDS, and answers buyers from that snapshot. A buyer request never causes
 // an outbound call (tests/egress-surface.test.ts), buyers cannot generate load on the publisher's
 // GAM, and the call volume is fixed by operator config (families × periods per cycle).
+// Entries close at the first local instant of the day after the period ends, in the network's
+// time zone; a closed period is withheld from buyers and dropped on refresh.
 //
 // Each forecast is a PROSPECTIVE line item — built in memory, sent to getAvailabilityForecast,
 // never saved. Nothing in GAM is created, modified or reserved. Only `availableUnits` is kept. It
@@ -75,14 +86,6 @@ export interface GamForecastSourceConfig {
   periods?: string[]; // absent → rolling window recomputed each cycle
 }
 
-
-// Calendar date "now" in the network's timezone.
-export function todayIn(timeZone: string, now: Date): DateParts {
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
-    .formatToParts(now)
-    .reduce<Record<string, string>>((acc, p) => ({ ...acc, [p.type]: p.value }), {});
-  return { year: Number(parts.year), month: Number(parts.month), day: Number(parts.day) };
-}
 
 // Current month + the next ROLLING_MONTHS-1, plus the current and next quarter.
 export function rollingPeriods(today: DateParts): string[] {
@@ -163,6 +166,8 @@ interface SnapshotEntry {
   available: number; // availableUnits as GAM returned it; rounded by the disclosure policy before reaching a buyer
   viewable: number | null; // availableUnits of the VIEWABLE_IMPRESSIONS alternative forecast, when GAM returns it
   fetchedAt: number;
+  startMs: number; // node-side start of the coverage window
+  endExclusiveMs: number; // first instant the period is closed in the network's time zone
 }
 
 export interface RefreshReport {
@@ -214,9 +219,17 @@ export class GamForecastSource implements ForecastSource {
     return { units: entry.available, viewableUnits: entry.viewable, asOf: entry.fetchedAt };
   }
 
+  // Node-side coverage of one entry: startMs can differ from asOf (when GAM replied) and is not
+  // exposed to buyers; the commercial contract will define these fields later.
+  coverage(family_id: string, period: string): { startMs: number; endExclusiveMs: number } {
+    const entry = this.freshEntry(family_id, period);
+    return { startMs: entry.startMs, endExclusiveMs: entry.endExclusiveMs };
+  }
+
   async listAvailability(): Promise<ListedAvailability[]> {
     const fresh: ListedAvailability[] = [];
     for (const [key, entry] of this.snapshot) {
+      if (this.isClosed(entry.endExclusiveMs)) continue;
       if (this.now() - entry.fetchedAt > GAM_MAX_STALENESS_MS) continue;
       const [family_id, period] = JSON.parse(key) as [string, string];
       fresh.push({ family_id, period, estimate: { units: entry.available, viewableUnits: entry.viewable, asOf: entry.fetchedAt } });
@@ -244,8 +257,13 @@ export class GamForecastSource implements ForecastSource {
     if (entry === undefined) {
       throw new ForecastUnavailableError(this.network === null ? "not_ready" : "unknown_period");
     }
+    if (this.isClosed(entry.endExclusiveMs)) throw new ForecastUnavailableError("unknown_period");
     if (this.now() - entry.fetchedAt > GAM_MAX_STALENESS_MS) throw new ForecastUnavailableError("stale");
     return entry;
+  }
+
+  private isClosed(endExclusiveMs: number): boolean {
+    return this.now() >= endExclusiveMs;
   }
 
   snapshotSize(): number {
@@ -256,6 +274,9 @@ export class GamForecastSource implements ForecastSource {
   // stale), and the report tells the operator what happened.
   async refresh(): Promise<RefreshReport> {
     const report: RefreshReport = { ok: 0, failed: 0, skipped: 0, errors: [] };
+    for (const [key, entry] of this.snapshot) {
+      if (this.isClosed(entry.endExclusiveMs)) this.snapshot.delete(key);
+    }
     try {
       this.network = await this.fetchNetwork();
     } catch (err) {
@@ -265,18 +286,40 @@ export class GamForecastSource implements ForecastSource {
     }
     const { timeZone, currencyCode, rootAdUnitId } = this.network;
     const today = todayIn(timeZone, new Date(this.now()));
-    const periods = this.config.periods ?? rollingPeriods(today);
+    const rawPeriods = this.config.periods ?? rollingPeriods(today);
+    const seen = new Set<string>();
+    const periods: Array<{ period: string; range: PeriodRange | null; endExclusiveMs: number | null }> = [];
+    for (const period of rawPeriods) {
+      const canonical = canonicalPeriod(period) ?? period;
+      if (seen.has(canonical)) continue;
+      seen.add(canonical);
+      const range = parsePeriod(period);
+      periods.push({ period, range, endExclusiveMs: range === null ? null : periodEndExclusiveMs(range, timeZone) });
+    }
+    if (
+      this.config.periods !== undefined &&
+      periods.length > 0 &&
+      periods.every((p) => p.endExclusiveMs !== null && this.isClosed(p.endExclusiveMs))
+    ) {
+      report.errors.push(`[gam] every period in gam.json "periods" is over; buyers get NOT_FOUND until it is updated.`);
+    }
 
     for (const [family_id, targeting] of this.config.families) {
-      for (const period of periods) {
-        const range = parsePeriod(period);
-        if (range === null || compareDates(range.end, today) < 0) {
-          report.skipped++; // unparseable or already over — nothing to forecast
+      for (const { period, range, endExclusiveMs } of periods) {
+        if (range === null || endExclusiveMs === null) {
+          report.skipped++; // unparseable — nothing to forecast
           continue;
         }
+        const sentAt = this.now();
+        if (this.isClosed(endExclusiveMs)) {
+          report.skipped++; // already over — do not call GAM
+          continue;
+        }
+        const pairToday = todayIn(timeZone, new Date(sentAt));
+        const startsImmediately = compareDates(range.start, pairToday) <= 0;
         const body = prospectiveLineItemXml({
           range,
-          startsImmediately: compareDates(range.start, today) <= 0,
+          startsImmediately,
           targeting,
           adUnitIds: targeting.adUnitIds ?? [rootAdUnitId],
           timeZone,
@@ -284,6 +327,10 @@ export class GamForecastSource implements ForecastSource {
         });
         try {
           const xml = await this.client.call("ForecastService", "getAvailabilityForecast", body);
+          if (this.isClosed(endExclusiveMs)) {
+            report.skipped++; // closed while GAM was answering — do not store it
+            continue;
+          }
           const available = Number(firstTagText(xml, "availableUnits"));
           if (!Number.isFinite(available)) throw new Error(`[gam] forecast response without availableUnits`);
           this.snapshot.set(seedKey(family_id, period), {
@@ -291,6 +338,8 @@ export class GamForecastSource implements ForecastSource {
             available,
             viewable: viewableAvailable(xml),
             fetchedAt: this.now(),
+            startMs: startsImmediately ? sentAt : periodStartMs(range, timeZone),
+            endExclusiveMs,
           });
           report.ok++;
         } catch (err) {
@@ -309,6 +358,12 @@ export class GamForecastSource implements ForecastSource {
     const rootAdUnitId = firstTagText(xml, "effectiveRootAdUnitId");
     if (!timeZone || !currencyCode || !rootAdUnitId) {
       throw new Error(`[gam] getCurrentNetwork response is missing timeZone/currencyCode/effectiveRootAdUnitId`);
+    }
+    try {
+      todayIn(timeZone, new Date(this.now()));
+    } catch (err) {
+      if (err instanceof RangeError) throw new Error("[gam] getCurrentNetwork returned an unknown time zone.");
+      throw err;
     }
     return { timeZone, currencyCode, rootAdUnitId };
   }
@@ -396,6 +451,15 @@ export function loadGamForecastSourceFromFile(
     for (const p of cfg.periods) {
       if (typeof p !== "string" || parsePeriod(p) === null) {
         throw new Error(`[gam] gam.json: period ${JSON.stringify(p)} is not YYYY-MM, Qn-YYYY or YYYY-Qn with a year from 2000 to 2099.`);
+      }
+    }
+    const seen = new Set<string>();
+    for (const p of cfg.periods as string[]) {
+      const canonical = canonicalPeriod(p)!;
+      if (seen.has(canonical)) {
+        process.stderr.write(`[gam] gam.json: period "${p}" repeats ${canonical}; it is queried once.\n`);
+      } else {
+        seen.add(canonical);
       }
     }
   }

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import { mkdtempSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -328,6 +328,33 @@ describe("config/gam.json loader", () => {
     expect(() => loadGamForecastSourceFromFile(dir, { GAM_SA_KEY_PATH: join(dir, "key.json") })).toThrow(message);
   });
 
+  it("warns on stderr once per repeated period, without file path, network code or key path", () => {
+    const dir = writeConfig({ ...valid, periods: ["Q4-2026", "2026-q4", "2026-10"] });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const source = loadGamForecastSourceFromFile(dir, { GAM_SA_KEY_PATH: join(dir, "key.json") });
+      expect(source).toBeInstanceOf(GamForecastSource);
+      const printed = stderr.mock.calls.map(([chunk]) => String(chunk)).join("");
+      expect(printed).toBe('[gam] gam.json: period "2026-q4" repeats Q4-2026; it is queried once.\n');
+      expect(printed).not.toContain(dir);
+      expect(printed).not.toContain("12345678");
+      expect(printed).not.toContain("key.json");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("still fails closed on an invalid period before emitting duplicate warnings", () => {
+    const dir = writeConfig({ ...valid, periods: ["Q4-2026", "2026-q4", "soon"] });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      expect(() => loadGamForecastSourceFromFile(dir, { GAM_SA_KEY_PATH: join(dir, "key.json") })).toThrow(/period/);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it("fails closed without a key path", () => {
     expect(() => loadGamForecastSourceFromFile(writeConfig(valid), {})).toThrow(/GAM_SA_KEY_PATH/);
   });
@@ -395,5 +422,116 @@ describe("get_forecast over a live GAM source", () => {
 
   it("ForecastUnavailableError carries only a reason", () => {
     expect(new ForecastUnavailableError("stale").message).toBe("forecast unavailable: stale");
+  });
+});
+
+describe("period closure in the snapshot", () => {
+  const zoneGoogle = (zone: () => string) => {
+    const calls: Call[] = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push({ url, headers: init.headers, body: init.body });
+      const reply = (status: number, text: string) => ({ ok: status < 400, status, text: async () => text });
+      if (url.endsWith("/NetworkService")) {
+        return reply(200, NETWORK_XML.replace("<timeZone>Europe/Madrid</timeZone>", `<timeZone>${zone()}</timeZone>`));
+      }
+      if (url.endsWith("/ForecastService")) return reply(200, forecastXml(5_000_000));
+      return reply(404, "");
+    };
+    return { calls, fetchImpl };
+  };
+
+  it("deduplicates equivalent period spellings before calling GAM", async () => {
+    const google = fakeGoogle();
+    const source = makeSource(google.fetchImpl, () => NOW, ["Q4-2026", "2026-q4", "2026-10"]);
+    const report = await source.refresh();
+    const forecasts = google.calls.filter((c) => c.url.endsWith("/ForecastService"));
+    expect(forecasts).toHaveLength(4);
+    expect(report).toEqual({ ok: 4, failed: 0, skipped: 0, errors: [] });
+  });
+
+  it("reports when every configured period is already over", async () => {
+    const google = fakeGoogle();
+    const report = await makeSource(google.fetchImpl, () => NOW, ["2026-08", "2026-09"]).refresh();
+    expect(report).toEqual({
+      ok: 0,
+      failed: 0,
+      skipped: 4,
+      errors: ['[gam] every period in gam.json "periods" is over; buyers get NOT_FOUND until it is updated.'],
+    });
+    expect(google.calls.filter((c) => c.url.endsWith("/ForecastService"))).toHaveLength(0);
+  });
+
+  it("coverage reports the node-side start and exclusive end of each entry", async () => {
+    let clock = NOW;
+    let forecasts = 0;
+    let sentAt = -1;
+    const google = fakeGoogle(() => {
+      forecasts++;
+      if (forecasts === 1) {
+        sentAt = clock;
+        clock += 5_000;
+      }
+      return 5_000_000;
+    });
+    const source = makeSource(google.fetchImpl, () => clock);
+    await source.refresh();
+
+    const october = source.coverage("display-ros", "2026-10");
+    const octoberEstimate = await source.getAvailability("display-ros", "2026-10");
+    expect(october.startMs).toBe(sentAt);
+    expect(october.startMs).not.toBe(octoberEstimate.asOf);
+    expect(octoberEstimate.asOf).toBe(sentAt + 5_000);
+    expect(october.endExclusiveMs).toBe(Date.UTC(2026, 9, 31, 23, 0, 0));
+    expect(source.coverage("display-ros", "2026-11")).toEqual({
+      startMs: Date.UTC(2026, 9, 31, 23, 0, 0),
+      endExclusiveMs: Date.UTC(2026, 10, 30, 23, 0, 0),
+    });
+
+    clock = Date.UTC(2026, 9, 31, 23, 0, 0);
+    let closedReason: unknown;
+    try {
+      source.coverage("display-ros", "2026-10");
+    } catch (err) {
+      closedReason = err;
+    }
+    expect(closedReason).toMatchObject({ reason: "unknown_period" });
+    let unknownReason: unknown;
+    try {
+      source.coverage("display-ros", "2027-06");
+    } catch (err) {
+      unknownReason = err;
+    }
+    expect(unknownReason).toMatchObject({ reason: "unknown_period" });
+  });
+
+  it("keeps getAvailability's public fields unchanged", async () => {
+    const source = makeSource(fakeGoogle().fetchImpl, () => NOW);
+    await source.refresh();
+    const estimate = await source.getAvailability("display-ros", "2026-10");
+    expect(Object.keys(estimate)).toEqual(["units", "viewableUnits", "asOf"]);
+  });
+
+  it("rejects an unknown network time zone without throwing", async () => {
+    const source = makeSource(zoneGoogle(() => "Not/AZone").fetchImpl, () => NOW);
+    const report = await source.refresh();
+    expect(report.ok).toBe(0);
+    expect(report.errors).toEqual(["[gam] getCurrentNetwork returned an unknown time zone."]);
+    expect(JSON.stringify(report)).not.toContain("Not/AZone");
+  });
+
+  it("a later unknown-zone refresh reports the error and keeps the previous network's data", async () => {
+    let zone = "Europe/Madrid";
+    let clock = NOW;
+    const source = makeSource(zoneGoogle(() => zone).fetchImpl, () => clock);
+    await source.refresh();
+    expect(await source.getAvailsBucket("display-ros", "2026-10")).toBe(FORECAST_BUCKET.MID);
+
+    zone = "Not/AZone";
+    clock = NOW + 30 * 60 * 1000;
+    const report = await source.refresh();
+    expect(report.ok).toBe(0);
+    expect(report.errors).toEqual(["[gam] getCurrentNetwork returned an unknown time zone."]);
+    expect(await source.getAvailsBucket("display-ros", "2026-10")).toBe(FORECAST_BUCKET.MID);
+    expect(await source.getAvailsBucket("display-ros", "2026-11")).toBe(FORECAST_BUCKET.MID);
   });
 });

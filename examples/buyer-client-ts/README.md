@@ -41,6 +41,7 @@ npx tsx examples/buyer-client-ts/demo.ts "$TOKEN" http://127.0.0.1:3900
 
 ```ts
 import { SellerMcpBuyerClient, BuyerAccessError } from "./client.js";
+import { defaultPeriod } from "./period.js";
 
 // The token (aud=seller-mcp-node) carries the buyer identity; mint it with
 // scripts/issue-buyer-token.ts. Set it once on the client, or per call via { token }.
@@ -52,7 +53,7 @@ const caps = await buyer.capabilities();
 
 try {
   const families = await buyer.discoverProducts();
-  const forecast = await buyer.getForecast(families[0].family_id, "Q4-2026");
+  const forecast = await buyer.getForecast(families[0].family_id, defaultPeriod());
   console.log(forecast.bucket); // "low" | "mid" | "high"
 } catch (err) {
   if (err instanceof BuyerAccessError) {
@@ -71,3 +72,6 @@ try {
 - `capabilities()` decodes the JWS payload but does **not** verify its signature. A production
   buyer agent should verify it against the node's JWKS before trusting the posture; that belongs
   to the full SDK.
+- `defaultPeriod()` picks the current or next quarter, shifted by +14 h so it is open in every
+  time zone. A publisher on live GAM answers `NOT_FOUND` for a period that is over or that it has not
+  configured. `agent.ts` takes another period from `PILOT_PERIOD`.

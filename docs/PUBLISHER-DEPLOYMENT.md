@@ -137,6 +137,11 @@ falls through to the synthetic source, so a partial seed still answers every req
 is `YYYY-MM`, `Qn-YYYY` or `YYYY-Qn`, the only formats a buyer can send; any other value stops the
 boot. A copy-ready template lives at [`config/examples/pilot-publisher/forecast.sample.json`](../config/examples/pilot-publisher/forecast.sample.json).
 
+> **Seeded periods do not close by themselves.** `forecast.json` has no network time zone, so a period
+> that is over keeps being answered and suggested as an alternative until you remove it. The
+> synthetic default answers any period, past ones included. Do not use either as a commercial offer.
+> The periods and figures above are illustrative: use your own.
+
 > **Still labeled synthetic.** Seeding makes the numbers realistic, but the node keeps
 > `synthetic: true` on every forecast result — pre-loaded data is not a live avail. Only the live
 > GAM source (see [The last mile](#the-last-mile--live-gam)) reports `synthetic: false`. This keeps
@@ -520,6 +525,19 @@ bucket. Buyers are answered from that snapshot (`synthetic: false`); a buyer req
 triggers a GAM call. A family missing from `gam.json` or a period outside the snapshot returns
 `NOT_FOUND`.
 
+**When a period closes.** A month or quarter stops being offered at the first instant of the day after
+it ends, in the time zone of your GAM network — not in UTC, nor in the server's time zone. From then
+on it returns `NOT_FOUND` and is not suggested as an alternative, even if the last forecast is recent
+or GAM is not answering. The new month and quarter of the default window appear on the next refresh,
+up to 30 minutes later. `create_intent` does not check this yet: it still accepts a closed period.
+
+- With a fixed `periods` list, update it before its periods end. When all of them are over, buyers get
+  `NOT_FOUND` for everything and the log says so on every refresh.
+- Two spellings of one period (`Q4-2026` and `2026-Q4`) are queried once, with a warning at boot.
+
+**A period that has already started** is forecast from the moment of the query to its end, not from
+its first day. The figure for the current month shrinks as the month goes by.
+
 **How volumes are presented (`check_availability`).** Buyers see your forecast for the product and
 period, rounded down to 2 significant figures by default (2,784,312 → 2,700,000): a forecast has no
 unit-level precision, and rounding down means the node never offers more than GAM forecasts. Adjust
@@ -549,6 +567,36 @@ omit `formats` / `channel` take them from their forecast targeting; what you wri
 **Forecast conditions.** GAM's availability depends on the prospective line item: dates, sizes,
 ad units, environment and priority. Mirror how the product is really sold — set `priority` (6–10,
 STANDARD line items) on a family when it is not sold at GAM's default priority.
+
+### Overlapping inventory
+
+Each family × period is a separate forecast. **Volumes are not additive and reserve nothing**: two
+figures can count the same impressions.
+
+- A quarter contains its months. Do not add a quarter to its months, nor treat the sum of the months
+  as the quarter.
+- Two families without `ad_unit_ids` both cover the whole network, and a family without it covers the
+  ad units of every other family.
+- The same ad unit in two families overlaps. So does a parent with its child: descendants are always
+  included, and the node does not read your ad unit tree, so it cannot warn you.
+- Different sizes, environment or priority do not prove that the inventory is separate. Your Ad Ops
+  team has to confirm it.
+
+Before offering a family, have Ad Ops fill in this sheet, and compare the node's figure with GAM's
+under the same conditions. Leave a family out of `buyer_access` in `catalog.json` until its sheet is
+approved; the node does not enforce this.
+
+| Field | Value |
+| --- | --- |
+| `family_id` and commercial name | |
+| Ad units included, descendants and exclusions | |
+| Sizes sold | |
+| Environment and, for video, the real maximum duration (the node queries with a fixed 30 s) | |
+| Line item type and priority it is sold at (the node queries as `STANDARD`) | |
+| Price unit | |
+| Families that share inventory with it | |
+| Period tested, node figure, GAM figure, time of each | |
+| Offered? Who decided, and when | |
 
 > **WSL2 note.** If the log shows `fetch failed (ETIMEDOUT)` while other tools reach Google fine,
 > Node's IPv4/IPv6 fallback is giving up too early. Start the node with

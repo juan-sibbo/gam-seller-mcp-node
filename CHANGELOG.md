@@ -32,6 +32,23 @@
   sellable. Fix the catalog, or set `MCP_FORCE_INTENT_RECONCILE=1` to revoke it. A grant removed
   from `buyer_access` is still revoked.
 
+### Fixed — closed periods with live GAM
+
+- **A period stops being offered when it ends in the GAM network's time zone.** Before, the last
+  forecast of a month or quarter was still served for up to 90 minutes after it closed. Now
+  `get_forecast` and `check_availability` return `NOT_FOUND`, and it is not suggested as an
+  alternative, even if GAM is not answering. A refresh that crosses midnight does not save a period
+  that closed meanwhile.
+- **Fixed `periods` in `gam.json`.** Two spellings of one period are queried once, with a warning at
+  boot. When every configured period is over, the log says so.
+- **Unknown network time zone.** If GAM returns a time zone the node does not know, the refresh is
+  reported as failed; before, it stopped the boot.
+- **Examples.** The TypeScript buyer client and the demo ask for a quarter that is open today instead
+  of a fixed `Q4-2026`. `PILOT_PERIOD` still wins in `agent.ts`.
+- **Not changed.** `create_intent` still accepts a closed period. `forecast.json` and the synthetic
+  source have no network time zone, so they still answer periods that are over: do not use them as a
+  commercial offer.
+
 ### Fixed — DSR restrictions no longer depend on the config
 
 - **A restriction (Art. 18) is kept when the buyer is not in `entitlements.json`.** Before, loading
