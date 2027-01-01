@@ -63,7 +63,7 @@ for (const family of families) {
     arguments: {
       token,
       family_id: family.family_id,
-      period: "2026-Q4",
+      period: "Q4-2026",
       client_request_id: crypto.randomUUID(),
     },
   });
@@ -80,7 +80,7 @@ if (chosen) {
     arguments: {
       token,
       family_id: chosen.family_id,
-      period: "2026-Q4",
+      period: "Q4-2026",
       price_ref: chosen.pricing_options.list_price,
       client_request_id: crypto.randomUUID(),  // idempotency
     },
@@ -95,6 +95,7 @@ if (chosen) {
   });
 }
 
+await transport.terminateSession();
 await client.close();
 ```
 
@@ -161,7 +162,7 @@ the family is, as in a media kit. Each appears only when the publisher has descr
 ```json
 {
   "family_id": "display-ros",
-  "period": "2026-Q4",
+  "period": "Q4-2026",
   "bucket": "mid",
   "synthetic": true,
   "request_id": "..."
@@ -209,7 +210,7 @@ forecast was taken; `synthetic` works as in `get_forecast`.
 
 ```json
 {
-  "intent_id": "int_...",
+  "intent_id": "3f2b8c1d-4e5a-4b6c-9d7e-8f9012345678",
   "status": "active",
   "firm_price": 4.5,
   "expires_at": "2026-07-31T12:15:00Z",
@@ -228,7 +229,7 @@ family's existence leaks.
 
 ```json
 {
-  "intent_id": "int_...",
+  "intent_id": "3f2b8c1d-4e5a-4b6c-9d7e-8f9012345678",
   "status": "revoked",
   "request_id": "..."
 }
@@ -273,5 +274,43 @@ await client.callTool({
 });
 ```
 
-A repeated `client_request_id` returns `INVALID_REQUEST`, and so does omitting it. Use a fresh
-value per call; reuse one only when retrying the same logical call.
+Omitting `client_request_id` returns `INVALID_REQUEST`. Use a fresh value for each logical call.
+The node spends the value when the call changes state or succeeds, and a repeat of a spent value
+returns `INVALID_REQUEST`. A call refused before any state change gives the value back, so you can
+retry it with the same value: an invalid argument such as a stale `price_ref`, a family outside
+your grant, a temporary `UNAVAILABLE`, or `RATE_LIMITED`. A call that fails after it changed state
+keeps the value spent, so a retry with it cannot repeat the change.
+
+A retry still counts against the tool's rate limit. `create_intent` allows one call per buyer every
+30 seconds, so a retry after a stale `price_ref` answers `RATE_LIMITED` until the window ends.
+
+If you lose a response, retrying with the same `client_request_id` after the window can return
+`INVALID_REQUEST`. That answer is ambiguous: it may mean your value was already spent, or that the
+request itself is invalid, such as a stale `price_ref`. `INVALID_REQUEST` does not prove that an
+intent exists or that the publisher received it, and no tool lets you query an intent. For
+`create_intent`, do not retry with a new `client_request_id` without checking: you could register
+a second intent. Confirm with the publisher's sales team instead.
+
+## HTTP sessions and limits
+
+Over the HTTP transport, send one JSON-RPC message per `POST /mcp`; a JSON array is refused. The
+node returns generic HTTP errors that do not say which limit was hit:
+
+- `400` — invalid JSON, an empty body, a JSON-RPC array, or a request other than `initialize`
+  without an `mcp-session-id` header. Initialize first and send the session id on later requests.
+- `403` — the `Origin` header is not allowed. Use an origin the publisher configured, or omit it.
+- `404` — the session id is unknown or expired (JSON-RPC `-32001`). Create a new `Client` and a
+  new `StreamableHTTPClientTransport`, then initialize again; the SDK transport keeps the old
+  session id and sends it on later requests.
+- `413` — the request body is too large. Send a smaller request.
+- `429` — the HTTP request quota is spent. Wait a minute before retrying; buyers behind the same
+  NAT share the quota.
+- `503` — the session limit is reached. Close your own idle sessions or wait for them to expire.
+
+Sessions expire after inactivity on POST requests; an open SSE GET does not keep a session alive.
+Call `await transport.terminateSession()` when you are done: it sends HTTP DELETE and releases the
+session. Without that DELETE, the session keeps its slot until it expires after 600 s without POST
+activity.
+
+Tool arguments can contain at most 16 elements (nested object members and array items included);
+the SDK refuses a larger call before any check.

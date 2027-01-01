@@ -28,10 +28,14 @@ In a second terminal, run the buyer agent it printed:
 npx tsx examples/buyer-client-ts/agent.ts "<token>" http://127.0.0.1:3900
 ```
 
-You should see the five tools exercised end to end, and a JSON line appended to
+The reference agent exercises five of the six tools, skipping `check_availability`. Look for a JSON line in
 `.pilot/data/intent-handoff.jsonl` for each commit — the artifact your sales rails pick up.
 
 ## Option B — manual steps
+
+The example keeps the audit anchor on the host. For independent timestamping, configure
+`MCP_ANCHOR_SINK=tsa` and `MCP_TSA_URL` together before starting the node. If an existing
+deployment already uses a TSA, keep that configuration and its state when upgrading.
 
 ```bash
 npm install && npm run build
@@ -39,7 +43,7 @@ npm install && npm run build
 # 1. Point at your real config (or omit for the bundled demo)
 export MCP_CONFIG_DIR=/path/to/your/config
 export MCP_REQUIRE_OPERATOR_CONFIG=1     # refuse to boot on demo config
-export MCP_ANCHOR_SINK=tsa               # anchor the audit trail to a third party (or "file")
+export MCP_ANCHOR_SINK=file              # local anchor for the rehearsal
 export MCP_INTENT_HANDOFF=file           # close the handoff loop
 
 # 2. Mint a token for an entitled buyer (identity = the token's sub)
@@ -85,8 +89,10 @@ The prototype is off the test track — the only remaining inputs are yours:
 
 1. **Real config values** — your product families, firm prices, buyer IDs and entitlements
    (`catalog.json` / `pricing.json` / `entitlements.json`), and your DSR contact (`deployment.json`).
-2. **A host** — a VM/server (or CDN/edge in front of one) with a domain and ports 80/443, per
-   [`deploy/`](../deploy/README.md).
+2. **A host** — a VM/server with a domain and ports 80/443, per [`deploy/`](../deploy/README.md);
+   buyers connect directly to Caddy, and a CDN, load balancer or other proxy in front is not covered
+   (see
+   [Admission limits and the trusted proxy](../deploy/README.md#admission-limits-and-the-trusted-proxy)).
 3. **The GAM last mile** — a **service account added to your GAM network** with a read role that
    can run forecasts, plus a `gam.json` mapping each family to its GAM targeting. The node then
    serves live avails (`synthetic: false`) from a ForecastService snapshot; without it the node is

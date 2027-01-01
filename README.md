@@ -19,11 +19,11 @@ Sell-side ad inventory (availability, pricing, product structure) lives inside a
 |------|---------------------|-------------------|
 | Data over-exposure | Agent can read raw avails, deal IDs, exact floor prices | Only coarse buckets and pre-declared families |
 | Accidental writes | Agent SDK can create orders, modify line items | No ad-server writes exist; the only write is a buyer's own soft commitment, which can never become a GAM order or an inventory hold |
-| No accountability | API calls are logged but not auditable | Hash-chained audit ledger; every allow/deny recorded |
+| No accountability | API calls are logged but not auditable | Hash-chained audit ledger records verified authentication outcomes, scope decisions and authenticated intent lifecycle decisions; other refusals are counted in metrics |
 
 ## How it works
 
-A buyer agent connects via MCP and gets five tools — three read-only, plus a buyer-scoped
+A buyer agent connects via MCP and gets six tools — four read-only, plus a buyer-scoped
 commitment primitive (create/revoke) that is the sole write surface:
 
 ```
@@ -63,7 +63,10 @@ Every call flows through the same pipeline before any domain logic runs:
   Buyer request
        │
        ▼
-  [SEC-GATE-3]  Replay detection — deduplicate client_request_id
+  [Schema]      Every string input bounded to its format (token, client_request_id, family_id, period, intent_id)
+       │
+       ▼
+  [Idempotency] client_request_id present (required by default) → else INVALID_REQUEST
        │
        ▼
   [Auth]        RS256 token validation → identity confirmed or AUTH_FAILED
@@ -73,6 +76,12 @@ Every call flows through the same pipeline before any domain logic runs:
        │
        ▼
   [Rate limit]  N=1 / T=30s per buyer_id
+       │
+       ▼
+  [SEC-GATE-3]  Replay detection — deduplicate client_request_id per authenticated buyer;
+       │        a call refused before any state change gives its id back
+       ▼
+  [Family]      family_id outside the buyer's catalog grant → answered as an unknown family
        │
        ▼
   [Domain]      Catalog / ForecastEngine — synthetic, seeded or live GAM forecast snapshot
@@ -92,14 +101,19 @@ Each request-path gate rejects on failure. One honest caveat to the diagram abov
 - **`client_request_id`** (the replay-guard deduplication key) is **required by default** on every
   authenticated surface since v0.9.0 — a request without it is rejected, so SEC-GATE-3 cannot be
   bypassed by omission. An operator can explicitly opt out for legacy clients with
-  `MCP_REQUIRE_IDEMPOTENCY_KEY=0`, which reopens that bypass.
+  `MCP_REQUIRE_IDEMPOTENCY_KEY=0`, which reopens that bypass. The presence check runs before auth;
+  the deduplication runs after auth, policy and the rate limit and is scoped to the authenticated
+  buyer, so a caller can only consume its own ids and two buyers may use the same id. A call refused
+  before any state change gives its id back, so the buyer can retry it with the same id.
 
 The rate-limit stage covers **every** authenticated tool — the read surfaces, `create_intent`,
 and `revoke_intent` — so no authenticated surface bypasses it.
 
-A corrupted or tampered on-disk ledger is **detected on startup** and the node refuses to serve
-(fail-closed on load, plus a chain-integrity verify before the first request) rather than
-resetting to an empty chain.
+A corrupted on-disk ledger, or one edited without recomputing the chain, is **detected on
+startup** and the node refuses to serve (fail-closed on load, plus a chain-integrity verify before
+the first request) rather than resetting to an empty chain. The ledger protects integrity against
+faults and casual edits, not against an operator with write access to the data directory: see
+[What the ledger proves](docs/ARCHITECTURE.md#what-the-ledger-proves-and-what-it-does-not).
 
 `create_intent` runs the same gates and adds one more before it records anything: the buyer's
 `price_ref` must match the family's current firm price, or the request is rejected.
@@ -159,9 +173,9 @@ npm run build
 npm run start:http   # HTTP transport on 127.0.0.1:3900
 ```
 
-Run the full buyer-agent walkthrough (scripted demo) — the five native tools driven over a real
-in-process MCP transport, ending in the governed refusals (fail-closed auth, Default-Deny,
-fail-closed pricing) and a verified audit chain:
+Run the full buyer-agent walkthrough (scripted demo) — five of the six native tools driven over
+a real in-process MCP transport (all except `check_availability`), ending in the governed refusals
+(fail-closed auth, Default-Deny, fail-closed pricing) and a verified audit chain:
 
 ```bash
 npm run demo          # or: npx tsx demo/run-demo.ts
@@ -217,8 +231,7 @@ see [`docs/PUBLISHER-DEPLOYMENT.md`](docs/PUBLISHER-DEPLOYMENT.md):
   **no outbound call** — forwarding is the operator's process, and a URL value is refused. A
   handoff record is a notification, never a GAM order or inventory hold.
 - **Harden for the road**: `MCP_REQUIRE_OPERATOR_CONFIG=1` (refuse to boot on demo config),
-  `MCP_ANCHOR_SINK=tsa` (anchor the
-  audit trail to a third party).
+  `MCP_ANCHOR_SINK=tsa` with `MCP_TSA_URL` for third-party timestamping.
 
 **Network egress — declared and bounded, not deny-all.** Buyer request handling makes no outbound
 network calls. The live GAM forecast (`gam.json`) calls Google's OAuth token endpoint and the Ad
@@ -313,7 +326,10 @@ buyer-scoped.
 **Opaque errors.** A denied request, a failed authentication, and a revoked token all return the
 same generic `AUTH_FAILED` code. Internal reasons never reach the buyer.
 
-**Audit-first.** Every allow/deny is written to the ledger before the response is sent.
+**Audit-first.** Verified authentication outcomes, scope decisions and authenticated intent
+lifecycle decisions are written to the ledger before the response is sent. Other refusals
+(unverified authentication, replay, rate limit, price mismatch and HTTP admission) are counted only
+in aggregate metrics.
 Buyer `buyer_id` values are pseudonymized (HMAC-SHA256) before entering the chain. Note that
 `buyer_id` and `request_id`, while stored in each audit entry, are not included in the
 hash-chain's canonical input (`audit/event.ts:50`); those fields are not covered by the
@@ -333,7 +349,7 @@ existing design decisions:
 | AEPD recommendation | This node |
 |---------------------|-----------|
 | Protection by design and by default | Default-Deny: every surface denied unless an explicit entitlement grants access |
-| Record and document agent actions | Append-only hash-chained audit ledger; every allow/deny recorded before the response is sent |
+| Record and document agent actions | Append-only hash-chained audit ledger records verified authentication outcomes, scope decisions and authenticated intent lifecycle decisions before the response is sent; other refusals are counted in aggregate metrics |
 | Control what leaves toward third parties, and with what traceability | Buyer-facing disclosure allowlist (SEC-GATE-*): exact pricing, deal IDs and raw availability are permanently blocked from responses. Network egress allowlist: the only outbound connections are the operator-opted audit anchors and the operator-opted GAM forecast refresh (see *Network egress* above), pinned by CI |
 | Govern agent memory with purpose and retention rules | DSR toolkit (Arts. 15/17/18/20); configurable retention window enforced on the audit ledger |
 

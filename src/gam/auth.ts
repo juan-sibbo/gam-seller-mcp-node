@@ -24,7 +24,21 @@ interface ServiceAccountKey {
   private_key: string;
 }
 
-export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{
+// Every call to Google ends on this deadline, so a hung endpoint cannot stall the forecast refresh.
+export const GAM_REQUEST_TIMEOUT_MS = 60_000;
+
+// Runs `request` with an abort signal that fires after timeoutMs, and reports a timeout as `label`.
+export async function withDeadline<T>(label: string, timeoutMs: number, request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    return await request(signal);
+  } catch (err) {
+    if (signal.aborted) throw new Error(`${label} timed out after ${timeoutMs} ms`);
+    throw err;
+  }
+}
+
+export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{
   ok: boolean;
   status: number;
   text(): Promise<string>;
@@ -46,7 +60,8 @@ export class ServiceAccountTokenProvider implements AccessTokenProvider {
   constructor(
     private readonly key: ServiceAccountKey,
     private readonly fetchImpl: FetchLike = fetch,
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = Date.now,
+    private readonly timeoutMs: number = GAM_REQUEST_TIMEOUT_MS
   ) {}
 
   async getAccessToken(): Promise<string> {
@@ -63,19 +78,23 @@ export class ServiceAccountTokenProvider implements AccessTokenProvider {
       .setExpirationTime(issuedAt + ASSERTION_TTL_SECONDS)
       .sign(privateKey);
 
-    const res = await this.fetchImpl(GOOGLE_TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-        assertion,
-      }).toString(),
+    const { res, text } = await withDeadline("[gam] OAuth token exchange", this.timeoutMs, async (signal) => {
+      const res = await this.fetchImpl(GOOGLE_TOKEN_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+          assertion,
+        }).toString(),
+        signal,
+      });
+      return { res, text: await res.text() };
     });
     if (!res.ok) {
       // Status only: the body can carry account identifiers.
       throw new Error(`[gam] OAuth token exchange failed (HTTP ${res.status}).`);
     }
-    const body = JSON.parse(await res.text()) as { access_token?: unknown; expires_in?: unknown };
+    const body = JSON.parse(text) as { access_token?: unknown; expires_in?: unknown };
     if (typeof body.access_token !== "string") {
       throw new Error(`[gam] OAuth token exchange returned no access_token.`);
     }

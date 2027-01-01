@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { AuditLedger, createMemoryLedger } from "../src/audit/ledger.js";
-import { createMemoryAnchor, HeadHashAnchor, verifyAfterRestore } from "../src/audit/anchor.js";
+import { createMemoryAnchor, HeadHashAnchor, verifyAfterRestore, type AnchorSink } from "../src/audit/anchor.js";
 import { PseudonymService } from "../src/audit/pseudonym.js";
 import { EventClass } from "../src/audit/event.js";
 import { anchorHead, startGamRefresh, verifyRestoredLedger } from "../src/server.js";
@@ -161,5 +161,56 @@ describe("fresh live-GAM node restarts before its first hourly anchor", () => {
 
     expect(restarted.allEntries().map((e) => e.event_class)).toContain(EventClass.RESTORE);
     expect(restarted.replayVerify().valid).toBe(true);
+  });
+});
+
+describe("anchorHead refuses unsafe anchors", () => {
+  let dir: string;
+  const p = (name: string) => join(dir, name);
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "anchor-head-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("does not anchor an unhealthy ledger and warns on stderr", () => {
+    const ledger = new AuditLedger(p("blocked/ledger.json"));
+    writeFileSync(p("blocked"), "x");
+    ledger.append(EventClass.TOKEN_ISSUANCE, { jti: "j1" });
+    expect(ledger.isPersistenceHealthy()).toBe(false);
+    const anchor = new HeadHashAnchor(p("anchor.json"));
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      anchorHead(ledger, anchor);
+      expect(anchor.count()).toBe(0);
+      expect(ledger.allEntries().map((e) => e.event_class)).toEqual([EventClass.TOKEN_ISSUANCE]);
+      const printed = stderr.mock.calls.map(([chunk]) => String(chunk)).join("");
+      expect(printed).toMatch(/not persisted/i);
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("does not append ANCHORING when the anchor was not confirmed, and warns", () => {
+    const ledger = new AuditLedger(p("ledger.json"));
+    ledger.append(EventClass.TOKEN_ISSUANCE, { jti: "j1" });
+    const sink: AnchorSink = {
+      append: () => {},
+      readAll: () => [],
+      isHealthy: () => true,
+    };
+    const anchor = new HeadHashAnchor(sink);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      anchorHead(ledger, anchor);
+      expect(ledger.allEntries().map((e) => e.event_class)).toEqual([EventClass.TOKEN_ISSUANCE]);
+      expect(anchor.latest()).toBeUndefined();
+      const printed = stderr.mock.calls.map(([chunk]) => String(chunk)).join("");
+      expect(printed).toMatch(/anchor.*not persisted/i);
+    } finally {
+      stderr.mockRestore();
+    }
   });
 });

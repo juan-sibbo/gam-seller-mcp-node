@@ -4,10 +4,11 @@ import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
 import type { AuditEvent } from "./event.js";
 import { EventClass } from "./event.js";
-import type { AuditLedger } from "./ledger.js";
+import { auditEventProblem, type AuditLedger } from "./ledger.js";
 import type { HeadHashAnchor } from "./anchor.js";
 import type { RetentionConfig } from "../config/deployment.js";
 import type { PseudonymService } from "./pseudonym.js";
+import { assertStateOwned } from "../state-guard.js";
 
 // Ledger retention — SIGNED A3 (s6-consent-hardening-acts-2026-07-05.md):
 //   hot 90 days → archive 12 months → automatic purge.
@@ -34,6 +35,75 @@ export interface ArchivedSegment {
   closed_at: string;      // ISO 8601
   entry_count: number;    // survives purge (aggregate, not personal data)
   entries: AuditEvent[] | null; // null after purge
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" ? code : "unknown";
+}
+
+function corruptArchive(path: string, reason: string): Error {
+  return new Error(
+    `[retention] Corrupt archive at ${path} — refusing to start (fail-closed). Cause: ${reason}`
+  );
+}
+
+function parseSegments(raw: unknown, path: string): ArchivedSegment[] {
+  if (!Array.isArray(raw)) throw corruptArchive(path, "segments must be an array");
+  const segments: ArchivedSegment[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const seg = raw[i];
+    if (!isRecord(seg)) throw corruptArchive(path, `segments[${i}] must be an object`);
+    const fromSeq = seg.from_seq;
+    const toSeq = seg.to_seq;
+    if (typeof fromSeq !== "number" || !Number.isInteger(fromSeq) || fromSeq < 0) {
+      throw corruptArchive(path, `segments[${i}].from_seq must be an integer >= 0`);
+    }
+    if (typeof toSeq !== "number" || !Number.isInteger(toSeq) || toSeq < 0) {
+      throw corruptArchive(path, `segments[${i}].to_seq must be an integer >= 0`);
+    }
+    if (fromSeq > toSeq) {
+      throw corruptArchive(path, `segments[${i}].from_seq must be <= to_seq`);
+    }
+    const headHash = seg.head_hash;
+    if (typeof headHash !== "string" || headHash.length === 0) {
+      throw corruptArchive(path, `segments[${i}].head_hash must be a non-empty string`);
+    }
+    const closedAt = seg.closed_at;
+    if (typeof closedAt !== "string" || Number.isNaN(Date.parse(closedAt))) {
+      throw corruptArchive(path, `segments[${i}].closed_at must be a parseable date`);
+    }
+    const entryCount = seg.entry_count;
+    if (typeof entryCount !== "number" || !Number.isInteger(entryCount) || entryCount < 0) {
+      throw corruptArchive(path, `segments[${i}].entry_count must be an integer >= 0`);
+    }
+    const rawEntries = seg.entries;
+    let entries: AuditEvent[] | null;
+    if (rawEntries === null) {
+      entries = null;
+    } else if (Array.isArray(rawEntries)) {
+      for (let j = 0; j < rawEntries.length; j++) {
+        const problem = auditEventProblem(rawEntries[j]);
+        if (problem !== null) throw corruptArchive(path, `segments[${i}].entries[${j}]${problem}`);
+      }
+      entries = rawEntries as AuditEvent[];
+    } else {
+      throw corruptArchive(path, `segments[${i}].entries must be null or an array of objects`);
+    }
+    segments.push({
+      from_seq: fromSeq,
+      to_seq: toSeq,
+      head_hash: headHash,
+      closed_at: closedAt,
+      entry_count: entryCount,
+      entries,
+    });
+  }
+  return segments;
 }
 
 export class RetentionService {
@@ -118,12 +188,22 @@ export class RetentionService {
 
   private load(): void {
     if (!this.persistPath) return;
+    let raw: string;
     try {
-      const raw = readFileSync(this.persistPath, "utf-8");
-      this.segments = JSON.parse(raw) as ArchivedSegment[];
-    } catch {
-      this.segments = [];
+      raw = readFileSync(this.persistPath, "utf-8");
+    } catch (err) {
+      if (errorCode(err) === "ENOENT") return;
+      throw new Error(
+        `[retention] Cannot read archive at ${this.persistPath} (${errorCode(err)}) — refusing to start (fail-closed)`
+      );
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw corruptArchive(this.persistPath, "invalid JSON");
+    }
+    this.segments = parseSegments(parsed, this.persistPath);
   }
 
   // True while every disk write has succeeded; false once a persist has failed (see save()).
@@ -134,6 +214,7 @@ export class RetentionService {
 
   private save(): void {
     if (!this.persistPath) return;
+    assertStateOwned();
     try {
       mkdirSync(dirname(this.persistPath), { recursive: true });
       writeFileSync(this.persistPath, JSON.stringify(this.segments, null, 2), "utf-8");

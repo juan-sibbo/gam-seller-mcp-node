@@ -1,5 +1,223 @@
 # Changelog
 
+## [Unreleased]
+
+### Breaking — audit state and operator commands
+
+- **Unreadable or malformed state files stop the boot.** A denylist, intent store, pseudonym key
+  store, ledger archive, DSR overlay or key file that is corrupt or cannot be read (for example,
+  bad permissions) now stops the node instead of being treated as absent or empty. An operator
+  command stops only for the stores it uses: `issue-token` does not check the content of the
+  denylist, for example. Malformed entries in the denylist, intent store or archive are rejected, and so is a
+  `dsr-state.json` with an unknown `schema_version`: its hashes used to be hashed again, which
+  re-exposed erased buyers. A TSA or S3 submission log that cannot be read also stops the boot; a
+  damaged line in it only resubmits that anchor.
+- **A damaged anchor file stops the boot.** A torn last line is reported as `anchor_torn_tail`; any
+  other damage as `anchor_corrupt`. The file sink also refuses to append to a damaged anchor file.
+  Copy `data` and `keys` with the node stopped before any repair.
+- **A volume with history and no ledger stops the boot.** If the denylist, intent store or ledger
+  archive has entries (or cannot be read) and there is no ledger, the node refuses to start
+  (`audit_history_missing`). Restore the complete `data` set from a consistent copy.
+- **Custom anchor sinks.** A sink set by `MCP_ANCHOR_SINK=<module>` must return in `readAll()` the
+  records it saved. The node re-reads each anchor to confirm it before trusting it and does not
+  boot if the record is missing. The optional methods `integrityIssue()` and `persistedHead()` are
+  available for diagnostics and for that confirmation.
+
+### Changed — boot reconciliation of intents
+
+- **Boot reconciliation with an inconsistent catalog.** An active intent whose family is still
+  granted to its buyer in `buyer_access` but is missing from `families` is now held, with a warning
+  that lists the ids, because the configuration is inconsistent; before, it was revoked. Holding it
+  is a temporary safeguard: it does not grant the buyer the family and does not make the intent
+  sellable. Fix the catalog, or set `MCP_FORCE_INTENT_RECONCILE=1` to revoke it. A grant removed
+  from `buyer_access` is still revoked.
+
+### Fixed — DSR restrictions no longer depend on the config
+
+- **A restriction (Art. 18) is kept when the buyer is not in `entitlements.json`.** Before, loading
+  `dsr-state.json` dropped it without a warning, and the next save removed it from the file: a
+  `restrict`, `unrestrict` or `suppress` of another buyer, or the migration of the old format at
+  boot or on any `dsr` command, `export` included. If the buyer came back to the config, the node
+  served them. Restrictions already lost this way cannot be recovered from the ledger: compare
+  `dsr-state.json` with your own record of requests and repeat the missing ones.
+- **`unrestrict` and `suppress` work on a restricted buyer that is not in the config.** Both remove
+  the plain id from `dsr-state.json`. `unrestrict` only lifts the restriction: access still depends
+  on `entitlements.json`, and the command's message now says so.
+
+### Fixed — verified start, shutdown anchor and recovery
+
+- **Verified opening before any write.** The node and the operator commands (`issue-token`,
+  `revoke-token`, `dsr`) read and verify the ledger, the anchor and the files the ledger proves must
+  exist before writing any data or key file. They use the same `MCP_ANCHOR_SINK` destination. If
+  that verification fails they exit with code 1 and leave the files as they were, except the owner
+  lease.
+  `issue-token` prints a token only after its audit record and local anchor are saved.
+- **First start and interrupted initialization.** A volume confirmed new gets an `anchoring` event
+  with `initialization: true` followed by the anchor. The first open writes no `restore` event. A
+  start interrupted between the two completes on the next boot.
+- **Boot and shutdown anchor.** The node does not listen until the boot anchor is saved and read
+  back locally. On `SIGTERM` or `SIGINT` it anchors the head locally if it still owns the state,
+  releases the lease and exits 0; if it has lost the lease it exits 1 without writing an anchor.
+  After `SIGKILL` there is no closing anchor: entries after the last anchor are checked by replaying
+  the chain, and the lease takes up to 20 s to become free.
+- **Anchor and lease limits.** Saving the local anchor mirror does not confirm submission to a TSA
+  or S3; pending records are retried at boot and on every anchor cycle. The node does not promise
+  durability across a power cut. The lease is a file with a clock, not a distributed lock: one node
+  per volume, on a filesystem that guarantees exclusive file creation. A process suspended for more
+  than 20 s loses the lease and exits; the orchestrator must restart it.
+- **`revoke-token` failure points.** If saving the denylist fails, the token is still valid after a
+  restart. If the command fails after that, the token is revoked but its audit record is missing:
+  fix the directory and run `revoke-token` again.
+- **Recovery guide and key path.** `docs/PUBLISHER-DEPLOYMENT.md` has a new section, "When the node
+  refuses to start", with the recovery table and what the node cannot detect. The key rotation
+  steps now name the real file, `keys/node-rs256.private.jwk.json`.
+- **Unsaved revocation.** An intent whose revocation could not be saved no longer gets a second
+  terminal audit event on a later pass.
+
+## [0.12.0] — per-buyer replay, granted families, hardening
+
+Consolidates the changes since 0.11.1: replay detection scoped to the
+authenticated buyer, family entitlement enforced on every family-taking tool, stricter input and
+config formats, boot reconciliation of intents on ungranted families, updated MCP SDK, HTTP
+admission limits and session caps, and hardening of secret files and Google calls. No new tools;
+the buyer contract stays `0.2.0`.
+
+### Breaking — operator config that booted before can now stop the boot
+
+Check these files before you upgrade. Each rule fails the boot with a message that names the entry.
+
+- **`catalog.json`**: every `family_id` must be 1-64 letters, digits, `.`, `_` or `-`, starting
+  with a letter or digit. A buyer can only send ids in that format, so a family outside it was
+  unreachable.
+- **`forecast.json`** and **`gam.json` `periods`**: every period must be `YYYY-MM`, `Qn-YYYY` or
+  `YYYY-Qn` with a year from 2000 to 2099.
+- **`forecast.json`**: two seeds for the same family and period are refused, also when they spell
+  the period differently (`Q4-2026` and `2026-Q4`). Before, the last one won silently.
+
+To migrate, rename or remove the entries the boot message names, and restart.
+
+### Breaking — HTTP clients and proxies
+
+Before upgrading, check these changes against buyer clients, reverse proxies and existing
+deployments:
+
+- **One message per POST.** Send one JSON-RPC message per `POST /mcp`. Any JSON array (empty, one
+  message or many) returns `400` with code `-32600` and nothing is dispatched. A body over `262144`
+  bytes returns `413`; an empty body or invalid JSON returns `400` with `-32700`.
+- **Origin.** A request without `Origin` is accepted. A present `Origin` on `/mcp` (any method) must
+  match one of the exact HTTPS origins in `MCP_ALLOWED_ORIGINS` (comma-separated, empty by default)
+  or the node returns `403`. The node sends no CORS headers.
+- **Quotas.** The node allows 60 POST/min per client IP and 180 POST/min in total, in a fixed window,
+  and returns `429` when either is spent. This is separate from the per-buyer, per-tool limits.
+  Buyers behind one NAT share the per-IP quota. Rejection responses are generic and do not name the
+  limit or its value; wait for the next minute window before retrying.
+- **Sessions.** At most 32 sessions are open at once and `MCP_HTTP_MAX_SESSIONS_PER_IP` (`1`-`32`,
+  default `8`) per IP; opening another returns `503`. A session with no POST for 600 s closes, and an
+  open GET SSE does not keep it alive. An unknown or expired session id now returns `404` with
+  `-32001` (was `400`); the client must run `initialize` again. A client that closes without an HTTP
+  DELETE leaves its session occupied until it expires; in the TypeScript SDK, call
+  `transport.terminateSession()` before `client.close()`. The example buyer client in
+  `examples/buyer-client-ts` now ends its HTTP session in `close()`, so repeated runs do not exhaust
+  the per-IP limit.
+- **Trusted proxy.** `MCP_TRUSTED_PROXY` is one literal IP. Only when the connection comes from that
+  IP does the node take the client IP from the last `X-Forwarded-For` value. Without it, every buyer
+  behind a proxy shares the proxy's IP, and therefore its quota and sessions. Setting
+  `MCP_TRUSTED_PROXY` without `MCP_ALLOWED_HOSTS` stops the boot.
+- **Hosts and the Docker recipe.** A node bound to loopback accepts only loopback names and returns
+  `421` for any other `Host`. Behind a proxy that forwards the public name, list that name in
+  `MCP_ALLOWED_HOSTS` or the proxy's requests fail. The `deploy/` recipe now sets
+  `MCP_ALLOWED_HOSTS` to `DOMAIN` and uses its own Docker network `edge` with a fixed IP for Caddy.
+  To upgrade an existing installation, run `down` without `-v` (which would delete the keys and the
+  audit ledger), then `up -d --build`.
+- **Anchor backend in the Docker recipe.** `deploy/.env.example` used to set
+  `MCP_ANCHOR_SINK=tsa` and now sets `file`. A `deploy/.env` copied from the old template keeps
+  `tsa`, and the node does not boot if the container does not receive `MCP_TSA_URL`.
+  `deploy/docker-compose.prod.yml` passes only `MCP_ANCHOR_SINK`, so adding `MCP_TSA_URL` to
+  `deploy/.env` is not enough. Two options: set `file` and accept a local anchor, which is not
+  independent evidence; or keep `tsa` and add `MCP_TSA_URL` with a second Compose file, as
+  `deploy/README.md` explains. Anyone with a working TSA should keep its configuration and state.
+  The boot failure existed before 0.12.0.
+
+### Changed — for buyer agents
+
+- Replay detection (SEC-GATE-3) runs after authentication, policy and the rate limit, keyed by the
+  authenticated buyer. Another caller cannot spend your `client_request_id`; two buyers may use
+  the same value.
+- A call refused before it changed any state gives its `client_request_id` back, so you can retry
+  it with the same value: an invalid argument such as a stale `price_ref`, a family outside your
+  grant, a temporary `UNAVAILABLE`, or `RATE_LIMITED`. A call that wrote state keeps the value
+  spent, so a retry cannot repeat the change.
+- A retry still counts against the tool's rate limit. `create_intent` allows one call per buyer
+  every 30 seconds, so a retry after a stale `price_ref` answers `RATE_LIMITED` until the window
+  ends; after the window, retrying a spent value returns `INVALID_REQUEST`. That code has several
+  causes (a spent value, a stale or mismatched `price_ref`, an unknown intent), so it does not show
+  that an earlier call had any effect, nor that the publisher received it.
+- A repeated `client_request_id` inside the rate window now answers `RATE_LIMITED` rather than
+  `INVALID_REQUEST`.
+- **Family entitlement.** `get_forecast`, `check_availability` and `create_intent` serve only
+  families in the buyer's `catalog.json` grant; a family outside the grant gets the same answer as
+  a family that does not exist, so a buyer cannot probe other families. The refusal is audited, and
+  only a catalog family is recorded with its id. Every authenticated tool registers through
+  `guardedTool`; a family input must be named `family_id` and is required exactly for
+  family-scoped tools, or the boot fails.
+- Every string input is bounded in the tool schema, and an out-of-format value is refused before
+  any handler runs: `token` up to 8 KB of base64url characters, `client_request_id` 1-128 of
+  `A-Z a-z 0-9 . _ : -`, `family_id` the 1-64 format above, `period` `YYYY-MM`, `Qn-YYYY` or
+  `YYYY-Qn` (years 2000-2099), `intent_id` a UUID matched case-insensitively. A period is stored and
+  answered in one spelling (`2026-10`, `Q4-2026`), and every source key uses that spelling.
+
+### Changed — operators
+
+- **Family grants and boot reconciliation.** Before upgrading, review `buyer_access` in
+  `catalog.json`: `get_forecast`, `check_availability` and `create_intent` serve only families
+  listed for the buyer, and a missing grant gets the same answer as an unknown family. At boot the
+  node revokes each active intent whose buyer is no longer granted its family, prints the ids to
+  stderr so you can retract them from the handoff destination, and audits each as `INTENT_REVOKED`
+  with reason `family_not_entitled`. It skips this on the bundled demo catalog. It holds the
+  intents of a buyer missing from `catalog.json`, which usually means a typo in a buyer key,
+  unless `MCP_FORCE_INTENT_RECONCILE=1` (`1`, `true` or `yes`) is set. If the ledger cannot persist
+  the revocations, the intents stay stored until a later boot.
+- **Dependencies.** `@modelcontextprotocol/sdk` 1.30.0 → 1.32.3 and `zod` ^4.4.3 → ^4.6.7; the lock
+  file is refreshed. No direct runtime dependency was added or removed. JSON-RPC batches (arrays of
+  any length, including empty or one message) are refused by the node before the SDK, and tool
+  arguments are capped at 16 elements (counted across nested objects and arrays) via
+  `maxToolInputElements`.
+- **Authentication audit.** `BUYER_AUTHENTICATION` is written only for a verified buyer identity
+  (`allow`) or a revoked token whose signature verified (`deny`, without `buyer_id`). A missing,
+  badly signed, expired, wrong-audience or subject-less token does not write to the ledger; it
+  counts in `mcp_auth_failures_total{reason="token_invalid"}`. Whoever counted those events in the
+  ledger must use the metric. Scope decisions and intent decisions (created, revoked, expired) of
+  authenticated buyers remain audited; replay, rate-limit, price-mismatch and HTTP-transport
+  refusals are only in metrics.
+- **HTTP rejection metric.** `mcp_http_rejected_total{reason}` counts MCP requests refused by the
+  node's admission controls before any tool runs, by reason: `host`, `origin`, `ip_quota`,
+  `global_quota`, `body_too_large`, `parse_error`, `batch`, `no_session`, `session_not_found`,
+  `session_limit`, `session_ip_limit`. It is a cumulative counter with no IP, origin, session or
+  buyer label. It does not count malformed URLs, unknown routes, denied `/metrics` requests, errors
+  answered by the MCP SDK or internal errors; bodies refused by Caddy never reach the node. Compute
+  the per-minute rate in Prometheus, for example `rate(mcp_http_rejected_total[5m]) * 60`.
+
+### Hardened
+
+- The RS256 private key and the pseudonym HMAC key store are written with mode `0600` and
+  tightened to `0600` on every load, so files left looser by an older version are fixed too; the
+  key directory is created `0700` and the Docker image creates `data/` and `keys/` with `0700`. A
+  failure to change a mode is reported to stderr, not fatal.
+- OAuth token exchanges and GAM SOAP calls end on a 60 s deadline instead of waiting on a hung
+  endpoint.
+
+### Limits and scope
+
+- No new MCP tools; the buyer contract stays `0.2.0`. Forecasts, list prices and disclosure rules
+  are unchanged.
+- Family entitlement covers the authenticated family-taking tools; `discover_products` continues
+  to list only the buyer's granted families. Intent reconciliation runs at boot, not on catalog
+  changes while the node is running.
+- HTTP quotas, sessions, replay and rate-limit state are in memory per process; the
+  single-instance constraint is unchanged. One IP can hold up to 8 of the 32 sessions, and three
+  IPs can exhaust the 180 POST/min global quota. IPv6 addresses are counted one by one; there is
+  no prefix grouping.
+
 ## [0.11.1] — 2026-09-30 — a node that restarts
 
 ### Fixed — a node that served traffic could not restart (`head_hash_mismatch`)

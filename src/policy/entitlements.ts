@@ -20,9 +20,11 @@ export interface EntitlementsConfig {
 
 export class EntitlementStore {
   private readonly index: Map<string, Entitlement>;
-  // Art. 18 GDPR restriction: entitlement is kept but not served — get() returns
-  // undefined, so the Policy Engine produces DENY (Default-Deny does the rest).
-  private readonly suspended: Map<string, Entitlement>;
+  // Art. 18 GDPR restriction: raw buyer_ids whose access is suspended. Kept separate from the
+  // config-derived index — a restriction is a data subject's right, independent of whether the
+  // operator config currently grants the buyer (and must survive config changes / DSR commands
+  // on other buyers). get() returns undefined for restricted ids (Policy Engine DENY).
+  private readonly restricted: Set<string>;
   // Art. 17 GDPR erasure: buyer_ids removed by a data-subject request. Tracked so the
   // erasure is durable across restarts and survives a later config re-grant.
   private readonly erased: Set<string>;
@@ -32,7 +34,7 @@ export class EntitlementStore {
 
   constructor(config: EntitlementsConfig, persistPath: string | null = null) {
     this.index = new Map(config.entitlements.map((e) => [e.buyer_id, e]));
-    this.suspended = new Map();
+    this.restricted = new Set();
     this.erased = new Set();
     this.persistPath = persistPath;
     if (persistPath) {
@@ -45,22 +47,21 @@ export class EntitlementStore {
 
   // Re-apply persisted DSR overrides on top of the config-derived index. Erasure takes precedence
   // over restriction. `erased` holds HASHES (#83); a v1 overlay stores hashes, a legacy overlay
-  // stores raw ids that are hashed here on load. Returns true if a legacy overlay was migrated.
+  // stores raw ids that are hashed here on load. Restrictions are loaded independently of the
+  // config: an id is kept in `restricted` even if the config does not currently grant it, so a
+  // migration or a DSR command on another buyer can never silently drop it. The index is never
+  // mutated here. Returns true if a legacy overlay was migrated.
   private applyOverlay(state: DsrState): boolean {
     const legacy = state.schema_version !== DSR_STATE_SCHEMA_VERSION;
     for (const entry of state.suppressed) {
       // v1 entries are already hashes; legacy entries are raw and must be hashed now.
       this.erased.add(legacy ? hashBuyerId(entry) : entry);
     }
-    // `restricted` is always the raw buyer_id (a reversible Art. 18 restriction). Move the
-    // config-granted entitlement into `suspended`, skipping any buyer whose id is erased.
+    // `restricted` is always the raw buyer_id (a reversible Art. 18 restriction). Keep every
+    // non-erased id regardless of config membership; erasure takes precedence over restriction.
     for (const buyer_id of state.restricted) {
       if (this.erased.has(hashBuyerId(buyer_id))) continue;
-      const entitlement = this.index.get(buyer_id);
-      if (entitlement) {
-        this.index.delete(buyer_id);
-        this.suspended.set(buyer_id, entitlement);
-      }
+      this.restricted.add(buyer_id);
     }
     return legacy && state.suppressed.length > 0;
   }
@@ -71,48 +72,51 @@ export class EntitlementStore {
     saveDsrState(this.persistPath, {
       schema_version: DSR_STATE_SCHEMA_VERSION,
       suppressed: [...this.erased], // hashes (#83)
-      restricted: [...this.suspended.keys()], // raw (reversible Art. 18)
+      restricted: [...this.restricted], // raw (reversible Art. 18)
     });
   }
 
   get(buyer_id: string): Entitlement | undefined {
     // An erased buyer must never be served, even if a later config re-grant put them back in the
-    // index — `erased` (hashed) is the authoritative "must never be served" set (#83).
+    // index — `erased` (hashed) is the authoritative "must never be served" set (#83). A
+    // restricted buyer is denied too, whether or not the config grants it.
     if (this.erased.has(hashBuyerId(buyer_id))) return undefined;
+    if (this.restricted.has(buyer_id)) return undefined;
     return this.index.get(buyer_id);
   }
 
   has(buyer_id: string): boolean {
-    return this.index.has(buyer_id) && !this.erased.has(hashBuyerId(buyer_id));
+    return this.get(buyer_id) !== undefined;
   }
 
-  // DSR restriction (Art. 18): stop processing without deleting the record.
+  // DSR restriction (Art. 18): stop processing without deleting the record or mutating the
+  // config-derived index. Suppressed, already-restricted or unconfigured buyers are a no-op.
   suspend(buyer_id: string): boolean {
-    const entitlement = this.index.get(buyer_id);
-    if (!entitlement) return false;
-    this.index.delete(buyer_id);
-    this.suspended.set(buyer_id, entitlement);
+    if (this.erased.has(hashBuyerId(buyer_id))) return false;
+    if (this.restricted.has(buyer_id)) return false;
+    if (!this.index.has(buyer_id)) return false;
+    this.restricted.add(buyer_id);
     this.persist();
     return true;
   }
 
+  // Lift an Art. 18 restriction. Never creates a grant: an unconfigured buyer stays undefined.
   reinstate(buyer_id: string): boolean {
-    const entitlement = this.suspended.get(buyer_id);
-    if (!entitlement) return false;
-    this.suspended.delete(buyer_id);
-    this.index.set(buyer_id, entitlement);
+    if (!this.restricted.has(buyer_id)) return false;
+    this.restricted.delete(buyer_id);
     this.persist();
     return true;
   }
 
   isSuspended(buyer_id: string): boolean {
-    return this.suspended.has(buyer_id);
+    return this.restricted.has(buyer_id);
   }
 
-  // DSR erasure (Art. 17): remove the record entirely (active or suspended) and record the
+  // DSR erasure (Art. 17): remove the record entirely (active or restricted) and record the
   // erasure durably, so it persists across restarts and is not undone by a later config re-grant.
   remove(buyer_id: string): boolean {
-    const removed = this.index.delete(buyer_id) || this.suspended.delete(buyer_id);
+    const removed = this.index.delete(buyer_id);
+    this.restricted.delete(buyer_id);
     this.erased.add(hashBuyerId(buyer_id)); // store the hash, never the raw id (#83)
     this.persist();
     return removed;

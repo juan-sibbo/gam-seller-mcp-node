@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from "fs";
 import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
+import { assertStateOwned } from "../state-guard.js";
 
 // File-backed store of buyer commitments — v0.5 Bloque B (plan-core-v04 §3).
 // An Intent records that an AUTHENTICATED buyer expressed firm intent over a product
@@ -50,6 +51,104 @@ export const DEFAULT_INTENT_TTL_MS = 15 * 60 * 1000;
 // commitment. Terminal events already live in the ledger (the record of record).
 interface IntentStoreFile {
   intents: Intent[];
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+function isParseableDate(v: unknown): v is string {
+  return typeof v === "string" && !Number.isNaN(Date.parse(v));
+}
+
+function isIntentStatus(v: unknown): v is IntentStatus {
+  return v === "active" || v === "expired" || v === "revoked";
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" ? code : "unknown";
+}
+
+function corruptIntentStore(path: string, reason: string): Error {
+  return new Error(
+    `[intent] Corrupt intent store at ${path} — refusing to start (fail-closed). Cause: ${reason}`
+  );
+}
+
+function parseIntents(raw: string, path: string): Intent[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw corruptIntentStore(path, "invalid JSON");
+  }
+  if (!isRecord(parsed)) throw corruptIntentStore(path, "not an object");
+  if (!Array.isArray(parsed.intents)) {
+    throw corruptIntentStore(path, "intents is not an array");
+  }
+  const intents: Intent[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < parsed.intents.length; i++) {
+    const v = parsed.intents[i];
+    if (!isRecord(v)) throw corruptIntentStore(path, `intents[${i}] must be an object`);
+    const intent_id = v.intent_id;
+    const buyer_id = v.buyer_id;
+    const family_id = v.family_id;
+    const period = v.period;
+    const currency = v.currency;
+    const firm_price = v.firm_price;
+    const status = v.status;
+    const created_at = v.created_at;
+    const expires_at = v.expires_at;
+    if (!isNonEmptyString(intent_id)) {
+      throw corruptIntentStore(path, `intents[${i}].intent_id must be a non-empty string`);
+    }
+    if (!isNonEmptyString(buyer_id)) {
+      throw corruptIntentStore(path, `intents[${i}].buyer_id must be a non-empty string`);
+    }
+    if (!isNonEmptyString(family_id)) {
+      throw corruptIntentStore(path, `intents[${i}].family_id must be a non-empty string`);
+    }
+    if (!isNonEmptyString(period)) {
+      throw corruptIntentStore(path, `intents[${i}].period must be a non-empty string`);
+    }
+    if (!isNonEmptyString(currency)) {
+      throw corruptIntentStore(path, `intents[${i}].currency must be a non-empty string`);
+    }
+    if (typeof firm_price !== "number" || !Number.isFinite(firm_price) || firm_price < 0) {
+      throw corruptIntentStore(path, `intents[${i}].firm_price must be a finite number >= 0`);
+    }
+    if (!isIntentStatus(status)) {
+      throw corruptIntentStore(path, `intents[${i}].status is invalid`);
+    }
+    if (!isParseableDate(created_at)) {
+      throw corruptIntentStore(path, `intents[${i}].created_at must be a parseable date`);
+    }
+    if (!isParseableDate(expires_at)) {
+      throw corruptIntentStore(path, `intents[${i}].expires_at must be a parseable date`);
+    }
+    if (seen.has(intent_id)) {
+      throw corruptIntentStore(path, `intents[${i}].intent_id is duplicated`);
+    }
+    seen.add(intent_id);
+    intents.push({
+      intent_id,
+      buyer_id,
+      family_id,
+      period,
+      firm_price,
+      currency,
+      status,
+      created_at,
+      expires_at,
+    });
+  }
+  return intents;
 }
 
 export class IntentStore {
@@ -130,6 +229,20 @@ export class IntentStore {
     return expired;
   }
 
+  // Active intents still inside their TTL. Read-only, so a caller can audit before it evicts.
+  // A lapsed intent is left for sweepExpired, so it ends as expired whatever the call order.
+  activeAt(now: Date = new Date()): Intent[] {
+    return Array.from(this.byId.values()).filter(
+      (intent) => intent.status === "active" && Date.parse(intent.expires_at) > now.getTime()
+    );
+  }
+
+  // Remove intents by id and persist once. OPERATOR path (boot reconciliation), not buyer-scoped.
+  evict(intent_ids: readonly string[]): void {
+    for (const id of intent_ids) this.byId.delete(id);
+    if (intent_ids.length > 0) this.save();
+  }
+
   // Count of live (non-terminal) intents held. Terminal ones are evicted on revoke/expiry.
   size(): number {
     return this.byId.size;
@@ -165,23 +278,20 @@ export class IntentStore {
     let raw: string;
     try {
       raw = readFileSync(this.persistPath, "utf-8");
-    } catch {
-      return; // No file yet — a fresh start is legitimate (first boot).
+    } catch (err) {
+      if (errorCode(err) === "ENOENT") {
+        return; // No file yet — a fresh start is legitimate (first boot).
+      }
+      throw new Error(
+        `[intent] Cannot read intent store at ${this.persistPath} (${errorCode(err)}) — refusing to start (fail-closed)`
+      );
     }
     // A corrupt overlay MUST NOT fail open: silently starting empty would drop every live
     // commitment (a buyer's revoke_intent would fail on a valid handle, and the TTL sweep
     // would never emit INTENT_EXPIRED). Fail-closed: refuse to start until an operator
     // inspects/removes the file — same rule as the denylist/DSR overlay.
-    let file: IntentStoreFile;
-    try {
-      file = JSON.parse(raw);
-      if (!Array.isArray(file.intents)) throw new Error("missing intents array");
-    } catch (err) {
-      throw new Error(
-        `[intent] Corrupt intent store at ${this.persistPath} — refusing to start with an empty store (fail-closed). Inspect or remove the file. Cause: ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
-    for (const intent of file.intents) {
+    const intents = parseIntents(raw, this.persistPath);
+    for (const intent of intents) {
       if (intent.status === "active") this.byId.set(intent.intent_id, intent);
     }
   }
@@ -194,6 +304,7 @@ export class IntentStore {
 
   private save(): void {
     if (!this.persistPath) return;
+    assertStateOwned();
     // Atomic write: write to .tmp then rename over the target. On POSIX, rename(2) is atomic at
     // the FS level, so a crash mid-write leaves either the old file or the new file intact, never
     // a torn one. This matters because load() is fail-closed on a corrupt intents.json — a torn

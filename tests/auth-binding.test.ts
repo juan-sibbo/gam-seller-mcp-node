@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { SignJWT } from "jose";
+import { randomUUID } from "crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { buildServer } from "../src/server.js";
@@ -17,6 +19,7 @@ import { RateLimiter } from "../src/rate-limiter/limiter.js";
 import { AuditLedger, createMemoryLedger } from "../src/audit/ledger.js";
 import { EventClass } from "../src/audit/event.js";
 import { ReplayGuard } from "../src/audit/replay.js";
+import { MetricsRegistry } from "../src/metrics/registry.js";
 
 // Bloque A (v0.4) — buyer→node identity binding.
 // The vulnerability these tests close: pre-v0.4 the token was optional and buyer_id
@@ -39,6 +42,8 @@ interface AuthCtx {
   buyerIssuer: TokenIssuer;
   domain2Issuer: TokenIssuer;
   denylist: Denylist;
+  keyPair: KeyPairBundle;
+  metrics: MetricsRegistry;
 }
 
 async function setupAuthServer(): Promise<AuthCtx> {
@@ -52,6 +57,7 @@ async function setupAuthServer(): Promise<AuthCtx> {
   const domain2Issuer = new TokenIssuer(keyPair.privateKey);
   const wellKnown = new WellKnownService(keyPair.privateKey, keyPair.publicKey, TEST_DEPLOYMENT_CONFIG);
   const ledger = createMemoryLedger();
+  const metrics = new MetricsRegistry();
 
   const server = buildServer({
     store: new EntitlementStore(TEST_ENTITLEMENTS_DEMO_CONFIG),
@@ -66,13 +72,14 @@ async function setupAuthServer(): Promise<AuthCtx> {
     ledger,
     replayGuard: new ReplayGuard(),
     requireIdempotencyKey: false, // not exercising SEC-GATE-3 — see idempotency-required.test.ts
+    metricsRegistry: metrics,
   });
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-buyer-agent", version: "0.0.1" });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
-  return { client, ledger, buyerIssuer, domain2Issuer, denylist };
+  return { client, ledger, buyerIssuer, domain2Issuer, denylist, keyPair, metrics };
 }
 
 function firstText(result: Awaited<ReturnType<Client["callTool"]>>): string {
@@ -85,6 +92,41 @@ function firstText(result: Awaited<ReturnType<Client["callTool"]>>): string {
 async function buyerToken(ctx: AuthCtx, sub: string): Promise<string> {
   const { token } = await ctx.buyerIssuer.issue(sub, BUYER_AUD);
   return token;
+}
+
+async function signedToken(privateKey: CryptoKey, sub: string, expOffsetSeconds: number): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  return new SignJWT({ scope: "gam.readonly" })
+    .setProtectedHeader({ alg: "RS256" })
+    .setIssuer(BUYER_ISS)
+    .setSubject(sub)
+    .setAudience(BUYER_AUD)
+    .setExpirationTime(now + expOffsetSeconds)
+    .setIssuedAt(now)
+    .setJti(randomUUID())
+    .sign(privateKey);
+}
+
+function tokenInvalidFailures(metrics: MetricsRegistry): number {
+  const match = metrics
+    .render()
+    .match(/^mcp_auth_failures_total\{tool="discover_products",reason="token_invalid"\} (\d+)$/m);
+  return match ? Number(match[1]) : 0;
+}
+
+async function expectFiveAuthFailuresWithoutAudit(
+  ctx: AuthCtx,
+  argsFactory: () => Promise<Record<string, unknown>>
+): Promise<void> {
+  const sizeBefore = ctx.ledger.size();
+  for (let i = 0; i < 5; i++) {
+    const args = await argsFactory();
+    const result = await ctx.client.callTool({ name: "discover_products", arguments: args });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(firstText(result)).code).toBe("AUTH_FAILED");
+    expect(ctx.ledger.size()).toBe(sizeBefore);
+    expect(tokenInvalidFailures(ctx.metrics)).toBe(i + 1);
+  }
 }
 
 describe("Bloque A — buyer identity binding (discover_products)", () => {
@@ -150,6 +192,7 @@ describe("Bloque A — buyer identity binding (discover_products)", () => {
     expect(JSON.parse(firstText(result)).code).toBe("AUTH_FAILED");
     // Wrong-audience token is an auth failure, not a policy denial.
     expect(ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION)).toHaveLength(0);
+    expect(ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.BUYER_AUTHENTICATION)).toHaveLength(0);
   });
 
   // #5 — a revoked jti is denied even with a valid signature.
@@ -163,7 +206,48 @@ describe("Bloque A — buyer identity binding (discover_products)", () => {
     const authEvents = ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.BUYER_AUTHENTICATION);
     expect(authEvents).toHaveLength(1);
     expect(authEvents[0].payload.outcome).toBe("deny");
+    expect(authEvents[0].payload).toEqual({ outcome: "deny", surface: "product_discovery" });
+    expect(authEvents[0].buyer_id).toBeUndefined();
+    expect(JSON.stringify(authEvents)).not.toContain(ENTITLED_BUYER);
     expect(ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.SCOPE_RESOLUTION)).toHaveLength(0);
+  });
+
+  it("does not append to the ledger for a missing token", async () => {
+    await expectFiveAuthFailuresWithoutAudit(ctx, async () => ({}));
+  });
+
+  it("does not append to the ledger for a garbage token", async () => {
+    await expectFiveAuthFailuresWithoutAudit(ctx, async () => ({ token: "abc.def.ghi" }));
+  });
+
+  it("does not append to the ledger for a token signed by another key", async () => {
+    const other = await generateDevKeyPair();
+    const token = await signedToken(other.privateKey, ENTITLED_BUYER, 3600);
+    await expectFiveAuthFailuresWithoutAudit(ctx, async () => ({ token }));
+  });
+
+  it("does not append to the ledger for an expired token", async () => {
+    const token = await signedToken(ctx.keyPair.privateKey, ENTITLED_BUYER, -60);
+    await expectFiveAuthFailuresWithoutAudit(ctx, async () => ({ token }));
+  });
+
+  it("does not append to the ledger for a valid token with an empty sub", async () => {
+    const token = await signedToken(ctx.keyPair.privateKey, "", 3600);
+    const result = await ctx.client.callTool({ name: "discover_products", arguments: { token } });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(firstText(result)).code).toBe("AUTH_FAILED");
+    expect(ctx.ledger.size()).toBe(0);
+    expect(tokenInvalidFailures(ctx.metrics)).toBe(1);
+  });
+
+  it("leaves exactly one allow event for a valid token", async () => {
+    const token = await buyerToken(ctx, ENTITLED_BUYER);
+    const result = await ctx.client.callTool({ name: "discover_products", arguments: { token } });
+    expect(result.isError).toBeFalsy();
+    const authEvents = ctx.ledger.allEntries().filter((e) => e.event_class === EventClass.BUYER_AUTHENTICATION);
+    expect(authEvents).toHaveLength(1);
+    expect(authEvents[0].payload.outcome).toBe("allow");
+    expect(authEvents[0].payload.surface).toBe("product_discovery");
   });
 });
 
@@ -186,7 +270,7 @@ describe("Bloque A — buyer identity binding (get_forecast)", () => {
     const token = await buyerToken(ctx, ENTITLED_BUYER);
     const result = await ctx.client.callTool({
       name: "get_forecast",
-      arguments: { token, family_id: "fam-demo-01", period: "Q4-2026" },
+      arguments: { token, family_id: "display-ros", period: "Q4-2026" },
     });
     expect(result.isError).toBeFalsy();
     const body = JSON.parse(firstText(result));

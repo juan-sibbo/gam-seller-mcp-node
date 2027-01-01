@@ -56,11 +56,11 @@ function capture() {
 }
 
 describe("runDsrCli — command dispatch", () => {
-  it("export prints the toolkit's export JSON to stdout and returns 0", () => {
+  it("export prints the toolkit's export JSON to stdout and returns 0", async () => {
     const toolkit = stubToolkit();
     const { out, err, sink } = capture();
 
-    const code = runDsrCli(["export", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+    const code = await runDsrCli(["export", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
 
     expect(code).toBe(0);
     expect(toolkit.exportBuyer).toHaveBeenCalledWith("buyer-1");
@@ -68,11 +68,11 @@ describe("runDsrCli — command dispatch", () => {
     expect(err.join("")).toBe("");
   });
 
-  it("suppress prints the erasure result and reports the crypto-shred on stderr", () => {
+  it("suppress prints the erasure result and reports the crypto-shred on stderr", async () => {
     const toolkit = stubToolkit();
     const { out, err, sink } = capture();
 
-    const code = runDsrCli(["suppress", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+    const code = await runDsrCli(["suppress", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
 
     expect(code).toBe(0);
     expect(toolkit.suppressBuyer).toHaveBeenCalledWith("buyer-1");
@@ -81,24 +81,94 @@ describe("runDsrCli — command dispatch", () => {
     expect(err.join("")).toContain("3 entries now irreversibly anonymous");
   });
 
-  it("restrict reports the applied suspension on stderr and returns 0", () => {
+  it("restrict reports the applied suspension on stderr and returns 0", async () => {
     const toolkit = stubToolkit({ restrictBuyer: vi.fn(() => true) });
     const { err, sink } = capture();
 
-    const code = runDsrCli(["restrict", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+    const code = await runDsrCli(["restrict", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
 
     expect(code).toBe(0);
     expect(err.join("")).toContain("entitlement suspended (Art. 18)");
   });
 
-  it("unrestrict reports a NO-OP when the buyer was not restricted", () => {
+  it("unrestrict reports a NO-OP when the buyer was not restricted", async () => {
     const toolkit = stubToolkit({ unrestrictBuyer: vi.fn(() => false) });
     const { err, sink } = capture();
 
-    const code = runDsrCli(["unrestrict", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+    const code = await runDsrCli(["unrestrict", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
 
     expect(code).toBe(0);
     expect(err.join("")).toContain("NO-OP");
+  });
+
+  it("awaits an async makeToolkit", async () => {
+    const toolkit = stubToolkit();
+    const { out, sink } = capture();
+
+    const code = await runDsrCli(["export", "buyer-1"], {
+      makeToolkit: async () => toolkit,
+      ...sink,
+    });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(out.join(""))).toMatchObject({ buyer_id: "buyer-1" });
+  });
+});
+
+describe("runDsrCli — persistence health", () => {
+  const HEALTH_ERROR =
+    "[dsr] ERROR — the change could not be fully saved; fix the state directory and run the command again\n";
+
+  it("restrict returns 1 with only the error when persistence is unhealthy", async () => {
+    const toolkit = stubToolkit({
+      restrictBuyer: vi.fn(() => true),
+      isPersistenceHealthy: vi.fn(() => false),
+    });
+    const { out, err, sink } = capture();
+
+    const code = await runDsrCli(["restrict", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+
+    expect(code).toBe(1);
+    expect(err.join("")).toBe(HEALTH_ERROR);
+    expect(out.join("")).toBe("");
+    expect(err.join("")).not.toContain("entitlement suspended");
+  });
+
+  it("unrestrict returns 1 with only the error when persistence is unhealthy", async () => {
+    const toolkit = stubToolkit({
+      unrestrictBuyer: vi.fn(() => true),
+      isPersistenceHealthy: vi.fn(() => false),
+    });
+    const { out, err, sink } = capture();
+
+    const code = await runDsrCli(["unrestrict", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+
+    expect(code).toBe(1);
+    expect(err.join("")).toBe(HEALTH_ERROR);
+    expect(out.join("")).toBe("");
+    expect(err.join("")).not.toContain("unrestricted");
+  });
+
+  it("suppress returns 1 without result JSON or success text when persistence is unhealthy", async () => {
+    const toolkit = stubToolkit({ isPersistenceHealthy: vi.fn(() => false) });
+    const { out, err, sink } = capture();
+
+    const code = await runDsrCli(["suppress", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+
+    expect(code).toBe(1);
+    expect(err.join("")).toBe(HEALTH_ERROR);
+    expect(out.join("")).toBe("");
+    expect(err.join("")).not.toContain("now irreversibly anonymous");
+  });
+
+  it("export is unaffected by persistence health", async () => {
+    const toolkit = stubToolkit({ isPersistenceHealthy: vi.fn(() => false) });
+    const { out, sink } = capture();
+
+    const code = await runDsrCli(["export", "buyer-1"], { makeToolkit: () => toolkit, ...sink });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(out.join(""))).toMatchObject({ buyer_id: "buyer-1" });
   });
 });
 
@@ -107,11 +177,11 @@ describe("runDsrCli — usage errors fail before touching any store", () => {
     ["no arguments", [] as string[]],
     ["missing buyer_id", ["export"]],
     ["unknown command", ["delete", "buyer-1"]],
-  ])("%s → exit 1, prints usage, never builds the toolkit", (_label, argv) => {
+  ])("%s → exit 1, prints usage, never builds the toolkit", async (_label, argv) => {
     const makeToolkit = vi.fn();
     const { err, sink } = capture();
 
-    const code = runDsrCli(argv, { makeToolkit, ...sink });
+    const code = await runDsrCli(argv, { makeToolkit, ...sink });
 
     expect(code).toBe(1);
     expect(err.join("")).toContain("Usage: gam-seller-dsr");

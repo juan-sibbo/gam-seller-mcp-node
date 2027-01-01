@@ -271,40 +271,40 @@ describe("ReplayGuard — request-level replay prevention (SEC-GATE-3)", () => {
   });
 
   it("first occurrence is not a replay", () => {
-    expect(guard.isReplay("req-001")).toBe(false);
+    expect(guard.claim("buyer-1", "req-001")).toBe(true);
   });
 
   it("second occurrence within window is a replay → DENY", () => {
-    guard.record("req-001");
-    expect(guard.isReplay("req-001")).toBe(true);
+    guard.claim("buyer-1", "req-001");
+    expect(guard.claim("buyer-1", "req-001")).toBe(false);
   });
 
   it("different request_ids are independent", () => {
-    guard.record("req-001");
-    expect(guard.isReplay("req-002")).toBe(false);
+    guard.claim("buyer-1", "req-001");
+    expect(guard.claim("buyer-1", "req-002")).toBe(true);
   });
 
   it("expired entry is not a replay (window passed)", () => {
     // Use a 0ms window to force immediate expiry
     const shortGuard = new ReplayGuard(0);
-    shortGuard.record("req-old");
-    // After 0ms window, the entry should be expired
-    expect(shortGuard.isReplay("req-old")).toBe(false);
+    shortGuard.claim("buyer-1", "req-old");
+    expect(shortGuard.claim("buyer-1", "req-old")).toBe(true);
   });
 
   it("prune removes expired entries and keeps live ones", () => {
     const shortGuard = new ReplayGuard(0);
-    shortGuard.record("req-dead");
+    shortGuard.claim("buyer-1", "req-dead");
     const liveGuard = new ReplayGuard(15 * 60 * 1000);
-    liveGuard.record("req-live");
+    liveGuard.claim("buyer-1", "req-live");
     expect(shortGuard.prune()).toBe(1);
+    expect(liveGuard.prune()).toBe(0);
     expect(liveGuard.size()).toBe(1);
   });
 
-  it("replay of the same jti across 10 attempts is consistently detected", () => {
-    guard.record("jti-fixed");
+  it("replay of the same id across 10 attempts is consistently detected", () => {
+    guard.claim("buyer-1", "jti-fixed");
     for (let i = 0; i < 10; i++) {
-      expect(guard.isReplay("jti-fixed")).toBe(true);
+      expect(guard.claim("buyer-1", "jti-fixed")).toBe(false);
     }
   });
 });

@@ -67,20 +67,36 @@ valid DSR contact cannot lawfully respond to GDPR requests.
 `buyer_access` maps buyer IDs to the family IDs they can see. Buyers not listed get an empty
 result (Default-Deny), not an error.
 
+A `family_id` is 1-64 letters, digits, `.`, `_` or `-`, starting with a letter or digit. Buyers can
+only send ids in that format, so the node refuses to boot on a catalog family outside it.
+
 ### `config/entitlements.json` — MCP surface grants
 
 ```json
 {
   "entitlements": [
-    { "buyer_id": "wemass-buyer-001", "surface": "PRODUCT_DISCOVERY", "scope": "read" },
-    { "buyer_id": "wemass-buyer-001", "surface": "FORECAST",           "scope": "read" },
-    { "buyer_id": "agency-buyer-002", "surface": "PRODUCT_DISCOVERY",  "scope": "read" }
+    {
+      "buyer_id": "wemass-buyer-001",
+      "surfaces": ["product_discovery", "forecast", "intent"],
+      "scopes": ["gam.readonly"],
+      "phase": "phase-1-readonly"
+    },
+    {
+      "buyer_id": "agency-buyer-002",
+      "surfaces": ["product_discovery"],
+      "scopes": ["gam.readonly"],
+      "phase": "phase-1-readonly"
+    }
   ]
 }
 ```
 
-A buyer must have a `PRODUCT_DISCOVERY` entitlement to call `discover_products`, and a `FORECAST`
-entitlement to call `get_forecast`. Missing either returns `AUTH_FAILED`.
+Each buyer has one entry: `surfaces` lists the surfaces it may call. `product_discovery` covers
+`discover_products`; `forecast` covers `get_forecast` and `check_availability`; `intent` covers
+`create_intent` and `revoke_intent`. `well_known_capabilities` is public and needs no entitlement.
+Missing a surface returns `AUTH_FAILED`. Keep one entry per buyer: a repeated `buyer_id` replaces
+the earlier entry, so its surfaces are not added. `scopes` must include `gam.readonly` and `phase`
+must match the node's phase (`phase-1-readonly`).
 
 ### `config/pricing.json` — firm list prices (optional)
 
@@ -113,10 +129,13 @@ report export**, not a live API call — so the Low/Mid/High answers reflect rea
 }
 ```
 
+A seeded family is served only to buyers whose `catalog.json` `buyer_access` grants it. A family that is in `forecast.json` but in no grant is unreachable, like a family that does not exist.
+
 Each entry sets **exactly one** of `avail_impressions` (mapped through `thresholds`:
 `>= high → high`, `>= mid → mid`, else `low`) or a literal `bucket`. An unseeded family/period
-falls through to the synthetic source, so a partial seed still answers every request. A copy-ready
-template lives at [`config/examples/pilot-publisher/forecast.sample.json`](../config/examples/pilot-publisher/forecast.sample.json).
+falls through to the synthetic source, so a partial seed still answers every request. A `period`
+is `YYYY-MM`, `Qn-YYYY` or `YYYY-Qn`, the only formats a buyer can send; any other value stops the
+boot. A copy-ready template lives at [`config/examples/pilot-publisher/forecast.sample.json`](../config/examples/pilot-publisher/forecast.sample.json).
 
 > **Still labeled synthetic.** Seeding makes the numbers realistic, but the node keeps
 > `synthetic: true` on every forecast result — pre-loaded data is not a live avail. Only the live
@@ -158,7 +177,49 @@ MCP_HTTP_HOST=0.0.0.0    # change only if you're behind a reverse proxy
 MCP_HTTP_PORT=3900
 MCP_DATA_DIR=/var/lib/gam-seller/data   # optional: audit ledger, denylist, anchors, pseudonym keys
 MCP_KEYS_DIR=/var/lib/gam-seller/keys   # optional: persistent RS256 keypair
+MCP_ALLOWED_HOSTS=seller.example.com    # optional: public names a loopback-bound node answers to
+MCP_ALLOWED_ORIGINS=https://agent.example   # optional: exact HTTPS origins accepted on /mcp; empty accepts requests without Origin only
+MCP_TRUSTED_PROXY=10.0.0.2              # optional: one literal proxy IP allowed to supply X-Forwarded-For
+MCP_HTTP_MAX_SESSIONS_PER_IP=8          # optional: 1-32 sessions per client IP
 ```
+
+A node bound to `127.0.0.1` answers only to requests whose `Host` names `127.0.0.1`,
+`localhost` or `[::1]`, and refuses any other name with `421`. This stops a web page in your
+browser from reaching the node by rebinding its own DNS name to `127.0.0.1`. If a reverse proxy
+on the same machine forwards the public host name, list that name in `MCP_ALLOWED_HOSTS`. A node
+bound to `0.0.0.0`, as in the Docker recipe, checks the names only when `MCP_ALLOWED_HOSTS` is set.
+
+`MCP_TRUSTED_PROXY` names one literal IP. Only when a connection comes from that IP does the node
+read the client IP from the last value of `X-Forwarded-For`. Without it, every buyer behind a proxy
+shares the proxy's IP, and therefore its quotas and sessions. Setting `MCP_TRUSTED_PROXY` without
+`MCP_ALLOWED_HOSTS` refuses to start. An absent `Origin` header is accepted; a present `Origin` on
+`/mcp` (any method) must match one of the comma-separated HTTPS origins in `MCP_ALLOWED_ORIGINS`
+(empty by default), or the node returns `403`. The node sends no CORS headers.
+
+`POST /mcp` takes one JSON-RPC message and at most 262144 bytes of body. The node allows 60 POST/min
+per client IP (shared by buyers behind one NAT) and 180 POST/min in total, in a fixed window; these
+are separate from the per-buyer, per-tool limits. It allows 32 concurrent sessions in total and
+`MCP_HTTP_MAX_SESSIONS_PER_IP` (1-32, default 8) per IP. A session without a POST for 600 s closes;
+an open GET SSE does not keep it alive. Refusal responses are generic and do not name the limit or
+its value. `/health` and the well-known document do not consume quota or check `Origin`, but they
+do check `Host`. IPv6 addresses are counted individually, with no prefix grouping.
+
+| Condition | Response |
+| --- | --- |
+| JSON-RPC array (empty, one message or many) | `400`, code `-32600`; nothing is dispatched |
+| Empty body or invalid JSON | `400`, code `-32700` |
+| `Origin` present and not in `MCP_ALLOWED_ORIGINS` | `403` |
+| Unknown or expired session id | `404`, code `-32001`; the client must send `initialize` again |
+| Body over 262144 bytes | `413` |
+| Per-IP or global POST quota spent | `429` |
+| Session limit reached | `503` |
+
+A client that closes without sending HTTP DELETE leaves its session occupied until it expires; in
+the TypeScript SDK, call `transport.terminateSession()` before `client.close()`.
+
+The RS256 private key and the pseudonym key store are kept at mode `0600`: the node sets it on
+every start, so files written by an older version are tightened too. The Docker image creates
+`data/` and `keys/` with mode `0700`. A name in `MCP_ALLOWED_HOSTS` is matched without its port. Calls to Google (OAuth and the GAM SOAP API) end after 60 s.
 
 Persistence paths resolve relative to the installed module by default (not the launch
 directory), so the node cannot fail open to a fresh empty state if started from elsewhere.
@@ -201,7 +262,7 @@ Expected probe output:
 ```
 1. GET well-known trust anchor …
   OK  status 200
-  OK  Cache-Control present ('max-age=3600')
+  OK  Cache-Control present ('max-age=840')
   OK  body is JWS compact (3 dot-separated parts)
 ...
 === PROBE PASSED: all assertions green ===
@@ -215,7 +276,7 @@ version and an aggregate durability signal — never buyer data or counts.
 
 ```bash
 curl http://127.0.0.1:3900/health
-# {"status":"ok","version":"0.8.0","persistence_healthy":true}
+# {"status":"ok","version":"0.12.0","persistence_healthy":true}
 ```
 
 It always returns `200` while the process can answer (liveness). Watch the body:
@@ -223,15 +284,89 @@ It always returns `200` while the process can answer (liveness). Watch the body:
 failed — the node is still serving, but audit durability is at risk. **Alert on it** (and check
 disk / the `MCP_DATA_DIR` volume); it is not a reason to drop traffic.
 
-**`GET /metrics`** — Prometheus exposition, **loopback-only** (403 off-host) and only present
-when metrics are enabled. Scrape it from a local agent; never expose it off-host.
+**`GET /metrics`** — Prometheus exposition, **loopback-only** and only present when metrics are
+enabled. It returns `403` if the request does not come from loopback or carries `Forwarded` or any
+`X-Forwarded-*` header. A proxy on the same machine that does not add those headers is not detected,
+so block `/metrics` in the proxy; scrape it from a local agent and never expose it off-host.
+
+`mcp_http_rejected_total{reason}` counts MCP requests refused by the node's admission controls before
+any tool runs, by reason: `host`, `origin`, `ip_quota`, `global_quota`, `body_too_large`,
+`parse_error`, `batch`, `no_session`, `session_not_found`, `session_limit`, `session_ip_limit`. It
+is a cumulative counter with no IP, origin, session or buyer label. It does not count malformed
+URLs, unknown routes, denied `/metrics` requests, errors answered by the MCP SDK or internal
+errors; bodies refused by Caddy never reach the node. Compute the per-minute rate in Prometheus,
+for example `rate(mcp_http_rejected_total[5m]) * 60`.
+
+## When the node refuses to start
+
+Before writing any data or key file, the node and the operator commands (`issue-token`,
+`revoke-token`, `dsr`) read and verify the ledger, the anchor and the files the ledger proves must
+exist. They use the same anchor destination set by `MCP_ANCHOR_SINK`. If a check fails, the process
+exits with code 1 and leaves the files as they were, except the owner lease. A later failure, such
+as a boot anchor that cannot be saved, also exits 1, but the `restore` event, a new key or a
+migrated DSR overlay may already be written; the next start verifies them. `issue-token` prints a
+token only after its audit record and local anchor are saved.
+
+The node does not listen until the boot anchor is saved and read back from disk. A volume is
+initialized only after it is confirmed new: the node appends an `anchoring` event with
+`initialization: true`, then writes the anchor. The first open writes no `restore` event. If the
+start stops between the two, the next boot completes the initialization.
+
+On `SIGTERM` or `SIGINT` the node anchors the head locally if it still owns the state, releases
+the lease and exits 0. If it has lost the lease, it exits 1 without writing an anchor. After
+`SIGKILL` there is no closing anchor: entries written after the last anchor are checked by replaying
+the chain, and the lease takes up to 20 s to become free.
+
+If `revoke-token` fails while saving the denylist, the token remains valid after a restart. If it
+fails after that point, the token is revoked but its audit record is missing: fix the state
+directory and run `revoke-token` again.
+
+Limits:
+
+- Saving the local anchor mirror does not confirm submission to a TSA or S3. The node retries
+  pending records at boot and on every anchor cycle.
+- The node does not promise durability across a power cut.
+- The lease is a file with a clock, not a distributed lock. Run one node per volume, on a filesystem
+  that guarantees exclusive file creation. A process suspended for more than 20 s loses the lease
+  and exits; the orchestrator must restart it.
+- A custom sink (`MCP_ANCHOR_SINK=<module>`) must return in `readAll()` every record it saved. The
+  node re-reads the last record to confirm the anchor and does not start if it does not appear. The
+  optional methods `integrityIssue()` and `persistedHead()` report damage to the stored history and
+  re-read the last record without side effects.
+
+### Recovering from a refused start
+
+Stop the node and copy `data` and `keys` complete before touching anything. Do not delete files to
+"fix" the start.
+
+The audit gate prints its reason in parentheses. `Corrupt ...` and `Cannot read ...` are store error
+messages.
+
+| Message | Meaning | Action |
+| --- | --- | --- |
+| `anchor_torn_tail` | The last line of the anchor file is incomplete (an interrupted write). That line was never a confirmed anchor. | With the copy made, remove only that incomplete last line and start the node. The node verifies the earlier anchors. |
+| `anchor_corrupt`, `anchored_prefix_mismatch`, `replay_failed_at_seq_N` | Content altered or damaged. | Restore `data` from a coherent copy and investigate. Do not edit the file or anchor it again. |
+| `anchored_entry_missing` | The ledger is missing or has fewer entries than the anchored ones. | Restore the complete set from the same copy. |
+| `no_anchor_but_non_empty_ledger` | There is history without an anchor. | Restore the complete set from the same copy. |
+| `audit_history_missing` | There are revocations, intents or an archive without a ledger. | Restore the complete set from the same copy. |
+| `denylist_missing`, `intent_store_missing`, `pseudonym_keys_missing`, `ledger_archive_missing` | The ledger proves that file existed. | Restore the complete set from the same copy. |
+| `genesis_not_persisted`, `genesis_anchor_not_persisted`, `ledger_not_persisted`, `anchor_not_persisted`, the boot anchor could not be saved | Directory space or permissions. | Fix the directory and repeat the command or start. |
+| `Corrupt ...` or `Cannot read ...` from the denylist, intents, pseudonyms, keys, archive, DSR overlay or TSA/S3 submission log | File permissions or content. | Fix the permissions. If the content is damaged, restore the complete set from the same copy. |
+
+The copy must include `data` and `keys` together and be taken with the node stopped. Restoring an
+older copy loses revocations, DSR restrictions and erasures made after it: repeat them before
+starting. The product has no command to accept a history that does not verify; doing so would be an
+operator decision that leaves the earlier evidence without value.
+
+The node cannot detect the disappearance of `dsr-state.json` (the ledger has no event for it) or of
+the private key (a new key is generated and issued tokens stop working).
 
 ## Rotating keys
 
-RS256 keys are stored in `keys/node.private.jwk.json` (gitignored). To rotate:
+RS256 keys are stored in `keys/node-rs256.private.jwk.json` (gitignored). To rotate:
 
 1. Stop the node
-2. Delete `keys/node.private.jwk.json`
+2. Delete `keys/node-rs256.private.jwk.json`
 3. Restart — a new key pair is generated automatically
 4. Outstanding tokens signed with the old key will fail validation; re-issue tokens to buyers
 
@@ -264,6 +399,19 @@ docker compose stop seller-mcp-node
 docker compose run --rm --no-deps seller-mcp-node gam-seller-dsr suppress <buyer_id>
 docker compose start seller-mcp-node
 ```
+
+Run the CLI with the same `MCP_CONFIG_DIR`, `MCP_DATA_DIR`, `MCP_KEYS_DIR` and anchor settings as
+the node. Without `MCP_CONFIG_DIR`, an npm install reads the bundled example config: restrictions
+and erasures already saved are kept, but `restrict` answers `NO-OP` for a buyer that is not in that
+example, and nothing is restricted. Read the message: a `NO-OP` also exits with code 0.
+
+Restrictions and erasures live in `dsr-state.json`, apart from `entitlements.json`. Removing a buyer
+from the config and adding them back later does not lift a restriction. `unrestrict` lifts it even
+if the buyer is not in the config, and grants nothing: access still depends on `entitlements.json`.
+
+Versions up to 0.12.0 could drop a restriction from `dsr-state.json` when the buyer was not in the
+config. The ledger does not record it. After upgrading, compare the file with your own record of
+requests and repeat the missing ones.
 
 To drive the toolkit programmatically from an installed package, import it from the built
 distribution (not `src/`, which is not shipped):
@@ -307,6 +455,15 @@ Two deliberate properties:
   fails the buyer's commit (the audit ledger is the record of record). Delivery outcomes are on the
   `mcp_intent_handoff_total` metric.
 
+At boot the node revokes each active intent whose buyer is no longer granted its family, and prints
+the ids to stderr so you can retract them from the handoff destination. It skips this when the
+catalog is the bundled demo one. It holds the intents of a buyer that is missing from `catalog.json`,
+because that usually means a typo in a buyer key: fix the key, or set `MCP_FORCE_INTENT_RECONCILE=1`
+when removing the buyer was intended. It also holds, with a warning, the intents of a family that is
+granted in `buyer_access` but missing from `families`, a catalog error: add the family, or set
+`MCP_FORCE_INTENT_RECONCILE=1` to revoke them anyway. A grant removed from `buyer_access` is still
+revoked. If the ledger cannot persist the revocations, the intents stay stored until a later boot.
+
 ## Pilot road-readiness checklist
 
 Going from the demo track to a real pilot ("secondary roads") is all configuration. Set these and
@@ -317,10 +474,14 @@ connection:
 MCP_CONFIG_DIR=/etc/gam-seller/config    # your real deployment/catalog/entitlements/pricing(+forecast).json
 MCP_REQUIRE_OPERATOR_CONFIG=1            # refuse to boot on the bundled demo example (no accidental demo in prod)
 # MCP_REQUIRE_IDEMPOTENCY_KEY=0          # default: required. Set 0 ONLY for legacy clients — reopens the replay bypass (#82)
-MCP_ANCHOR_SINK=tsa                      # anchor the audit head-hash to an RFC 3161 timestamp authority (third-party tamper-evidence)
+MCP_ANCHOR_SINK=file                     # local anchor for the rehearsal
 MCP_INTENT_HANDOFF=file                  # close the handoff loop to your sales rails
 ```
 
+- The local anchor shares the host with the ledger. For independent timestamping, set
+  `MCP_ANCHOR_SINK=tsa` and provide `MCP_TSA_URL` to the node. If an existing deployment
+  uses a TSA, preserve its configuration and state. For Compose, follow the
+  [overlay instructions](../deploy/README.md).
 - Put the HTTP transport behind a reverse proxy that terminates **TLS** (the node speaks plaintext
   HTTP on loopback by design — issue #86).
 - Mint buyer tokens with `gam-seller-admin issue-token <buyer_id>` (node stopped; in Docker, see
@@ -403,7 +564,8 @@ positive integers. An optional `node_id_prefix` must be a DNS-safe slug.
 
 **All buyers get AUTH_FAILED**
 Check `config/entitlements.json` — the buyer must have an entry for the surface they're calling
-(`PRODUCT_DISCOVERY` for `discover_products`, `FORECAST` for `get_forecast`).
+(`product_discovery` for `discover_products`, `forecast` for `get_forecast` and
+`check_availability`, `intent` for `create_intent` and `revoke_intent`).
 
 **discover_products returns an empty families array**
 The buyer is entitled to the surface but has no families in `config/catalog.json`'s `buyer_access`

@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import { AllowedSurface, DeniedSurface } from "../src/policy/types.js";
 import { assertConsentFieldsEmpty } from "../src/catalog/consent-types.js";
 import { TEST_CATALOG_CONFIG } from "../src/catalog/store.js";
+import { EventClass } from "../src/audit/event.js";
+import { NOT_ENTITLED_FAMILY, responseText, setupFamilyServer } from "./support/family-server.js";
 
 // GOVERNANCE CONTRACT — the sovereign-governance invariants this node guarantees, consolidated
 // into ONE named, drift-proof suite. The auditor-legible version is docs/GOVERNANCE-CONTRACT.md.
@@ -61,5 +63,32 @@ describe("Governance Contract — sovereign-governance invariants (drift-proof)"
     expect([...allowed].sort()).toEqual(
       ["auth_context", "discovery", "error_envelope", "forecast", "intent", "product_discovery", "well_known"].sort()
     );
+  });
+
+  it("G6 · Per-buyer catalogs: every buyer tool that takes a family input refuses a family outside the buyer's catalog", async () => {
+    // Driven by the advertised tool list, so a new family-taking tool is covered without editing
+    // this test. If it needs other required arguments, add them here; the call fails until then.
+    const OTHER_REQUIRED_ARGS: Record<string, Record<string, unknown>> = {
+      get_forecast: { period: "2026-10" },
+      check_availability: { period: "2026-10", impressions: 1_000 },
+      create_intent: { period: "2026-10", price_ref: 45 },
+    };
+    const { client, call, ledger } = await setupFamilyServer();
+    const { tools } = await client.listTools();
+    const familyKeys = (t: (typeof tools)[number]) => Object.keys(t.inputSchema.properties ?? {}).filter((k) => /famil/i.test(k));
+    const familyTools = tools.filter((t) => familyKeys(t).length > 0);
+    expect(familyTools.map((t) => t.name)).toEqual(expect.arrayContaining(Object.keys(OTHER_REQUIRED_ARGS)));
+
+    for (const t of familyTools) {
+      const tool = t.name;
+      const families = Object.fromEntries(familyKeys(t).map((k) => [k, NOT_ENTITLED_FAMILY]));
+      const res = await call(tool, { ...OTHER_REQUIRED_ARGS[tool], ...families });
+      expect(res.isError, `${tool} must refuse a non-entitled family`).toBe(true);
+      const { request_id } = JSON.parse(responseText(res)) as { request_id: string };
+      const familyDeny = ledger
+        .allEntries()
+        .some((e) => e.event_class === EventClass.SCOPE_RESOLUTION && e.request_id === request_id && e.payload.reason === "family_not_entitled");
+      expect(familyDeny, `${tool} must audit the refusal`).toBe(true);
+    }
   });
 });

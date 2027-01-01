@@ -3,6 +3,7 @@ import { join } from "path";
 import { operatorConfigDir } from "../config/resolve.js";
 import { FORECAST_BUCKET, SyntheticForecastSource, type ForecastBucket } from "./engine.js";
 import type { AvailabilityEstimate, ForecastSource, ListedAvailability } from "./source.js";
+import { canonicalPeriod, parsePeriod } from "./period.js";
 
 // SeededForecastSource — a GAM-less forecast source seeded from operator-provided data (a
 // ONE-TIME GAM report export, NOT the live ForecastService/SOAP API). It lets a pilot run on the
@@ -54,7 +55,7 @@ interface SeededForecastConfig {
 // A JSON-encoded pair is a collision-proof composite key: ["a","b c"] and ["a b","c"] can never
 // serialize to the same string, so no family_id/period boundary ambiguity is possible.
 function seedKey(family_id: string, period: string): string {
-  return JSON.stringify([family_id, period]);
+  return JSON.stringify([family_id, canonicalPeriod(period) ?? period]);
 }
 
 export function bucketForImpressions(avails: number, t: ForecastThresholds): ForecastBucket {
@@ -139,6 +140,19 @@ export class SeededForecastSource implements ForecastSource {
           `[forecast] forecast.json buckets[${i}]: family_id and period must be non-empty strings.`
         );
       }
+      // A seed outside the buyer-facing period format could never be requested.
+      if (parsePeriod(entry.period) === null) {
+        throw new Error(
+          `[forecast] forecast.json buckets[${i}]: period ${JSON.stringify(entry.period)} is not YYYY-MM, Qn-YYYY or YYYY-Qn with a year from 2000 to 2099.`
+        );
+      }
+      const key = seedKey(entry.family_id, entry.period);
+      if (seeds.has(key)) {
+        throw new Error(
+          `[forecast] forecast.json buckets[${i}]: duplicate seed for ${entry.family_id} in ` +
+            `${canonicalPeriod(entry.period)}; every spelling of a period names the same period.`
+        );
+      }
       const hasBucket = entry.bucket !== undefined;
       const hasAvails = entry.avail_impressions !== undefined;
       if (hasBucket === hasAvails) {
@@ -168,9 +182,9 @@ export class SeededForecastSource implements ForecastSource {
           );
         }
         bucket = bucketForImpressions(entry.avail_impressions, thresholds);
-        units.set(seedKey(entry.family_id, entry.period), entry.avail_impressions);
+        units.set(key, entry.avail_impressions);
       }
-      seeds.set(seedKey(entry.family_id, entry.period), bucket);
+      seeds.set(key, bucket);
     });
     return new SeededForecastSource(seeds, fallback, units);
   }
