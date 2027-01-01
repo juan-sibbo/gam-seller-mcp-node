@@ -15,8 +15,9 @@
 
 import { randomUUID } from "node:crypto";
 import { SellerMcpBuyerClient, BuyerAccessError, type ProductFamily } from "./client.js";
+import { defaultPeriod } from "./period.js";
 
-const PERIOD = process.env.PILOT_PERIOD ?? "Q4-2026";
+const PERIOD = process.env.PILOT_PERIOD ?? defaultPeriod();
 
 function log(step: string, detail: string): void {
   console.log(`  ${step.padEnd(16)} ${detail}`);
@@ -70,8 +71,12 @@ async function main(): Promise<void> {
     console.log("\n✅  Full loop complete: discover → forecast → commit → revoke. Handoff drop written on commit.\n");
   } catch (err) {
     if (err instanceof BuyerAccessError) {
-      console.error(`\n⛔  Default-Deny: the node refused a call — code=${err.code}`);
-      console.error("    (Check the buyer's entitlements: INTENT surface + catalog access + a matching firm price.)");
+      if (err.code === "NOT_FOUND") {
+        console.error("\n⛔  NOT_FOUND: no forecast for this family and period; set PILOT_PERIOD to an open one.");
+      } else {
+        console.error(`\n⛔  Default-Deny: the node refused a call — code=${err.code}`);
+        console.error("    (Check the buyer's entitlements: INTENT surface + catalog access + a matching firm price.)");
+      }
       process.exitCode = 2;
     } else {
       throw err;

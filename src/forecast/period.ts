@@ -60,3 +60,37 @@ export function compareDates(a: DateParts, b: DateParts): number {
   return a.year - b.year || a.month - b.month || a.day - b.day;
 }
 
+// Calendar date "now" in the network's timezone.
+export function todayIn(timeZone: string, now: Date): DateParts {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+    .formatToParts(now)
+    .reduce<Record<string, string>>((acc, p) => ({ ...acc, [p.type]: p.value }), {});
+  return { year: Number(parts.year), month: Number(parts.month), day: Number(parts.day) };
+}
+
+function nextDay(date: DateParts): DateParts {
+  const d = new Date(Date.UTC(date.year, date.month - 1, date.day + 1));
+  return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+}
+
+// First instant whose local date reaches `date`. Anchoring on UTC midnight and binary-searching
+// a fixed window covers offsets from -12 to +14 without assuming any DST shift.
+function firstInstantOf(date: DateParts, timeZone: string): number {
+  const t = Date.UTC(date.year, date.month - 1, date.day);
+  let lo = t - 15 * 60 * 60 * 1000;
+  let hi = t + 13 * 60 * 60 * 1000;
+  while (hi - lo > 1) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (compareDates(todayIn(timeZone, new Date(mid)), date) >= 0) hi = mid;
+    else lo = mid;
+  }
+  return hi;
+}
+
+export function periodStartMs(range: PeriodRange, timeZone: string): number {
+  return firstInstantOf(range.start, timeZone);
+}
+
+export function periodEndExclusiveMs(range: PeriodRange, timeZone: string): number {
+  return firstInstantOf(nextDay(range.end), timeZone);
+}

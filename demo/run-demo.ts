@@ -30,13 +30,14 @@ import { AllowedSurface } from "../src/policy/types.js";
 import { RateLimiter } from "../src/rate-limiter/limiter.js";
 import { createMemoryLedger, type AuditLedger } from "../src/audit/ledger.js";
 import { ReplayGuard } from "../src/audit/replay.js";
+import { defaultPeriod } from "../examples/buyer-client-ts/period.js";
 
 const DEMO_BUYER = "pilot-buyer-001"; // entitled to every surface below
 const PRICE_PROBE_BUYER = "pilot-buyer-002"; // entitled to INTENT; used for the price-guard refusal
 const CURIOUS_BUYER = "curious-buyer-999"; // authenticated, but entitled to nothing (Default-Deny)
 const FAMILY = "display-ros";
 const FIRM_PRICE = 4.5; // matches TEST_PRICING_CONFIG for display-ros
-const PERIOD = "Q4-2026";
+const PERIOD = defaultPeriod();
 
 // The demo buyer is entitled to every surface it exercises; the curious buyer is deliberately
 // absent, so the node denies it by default (nothing to grant → DENY, never an error leak). A

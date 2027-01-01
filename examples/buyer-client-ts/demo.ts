@@ -10,6 +10,7 @@
 // Default base_url = http://127.0.0.1:3900.
 
 import { SellerMcpBuyerClient, BuyerAccessError } from "./client.js";
+import { defaultPeriod } from "./period.js";
 
 async function main(): Promise<void> {
   const token = process.argv[2];
@@ -40,7 +41,7 @@ async function main(): Promise<void> {
     }
 
     if (families.length > 0) {
-      const period = "Q4-2026";
+      const period = defaultPeriod();
       const forecast = await buyer.getForecast(families[0]!.family_id, period);
       console.log(
         `\nget_forecast(${forecast.family_id}, ${period}) -> bucket=${forecast.bucket} (synthetic=${forecast.synthetic})`
