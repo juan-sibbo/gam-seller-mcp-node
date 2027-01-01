@@ -24,6 +24,17 @@ export const EventClass = {
 
 export type EventClass = (typeof EventClass)[keyof typeof EventClass];
 
+// Ratified classes that no code path emits yet, each with the reason. A class leaves this list in
+// the same change that starts emitting it. tests/audit-taxonomy.test.ts enforces the partition:
+// every class is either emitted or reserved here, never both and never neither.
+export const RESERVED_EVENT_CLASSES = {
+  [EventClass.SOFT_LOCK_SET]:           "soft locks are deferred to Tier 2; the node places no inventory hold",
+  [EventClass.SOFT_LOCK_EXPIRED]:       "soft locks are deferred to Tier 2; the node places no inventory hold",
+  [EventClass.SOFT_LOCK_REVOKED]:       "soft locks are deferred to Tier 2; the node places no inventory hold",
+  [EventClass.OPERATOR_GATE_APPROVAL]:  "no operator approval gate exists; create_intent commits without one",
+  [EventClass.OPERATOR_GATE_REJECTION]: "no operator approval gate exists; create_intent commits without one",
+} as const satisfies Partial<Record<EventClass, string>>;
+
 // Ledger entry — append-only, hash-chained.
 // payload: MUST be minimized (no secrets, tokens, SOAP faults, stack traces, GAM IDs,
 // raw avails, exact pricing, or unminimized commercial intelligence — KANON §Logs-y-Audit).

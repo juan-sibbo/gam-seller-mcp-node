@@ -1,5 +1,79 @@
 # Changelog
 
+## [Unreleased]
+
+### Breaking — audit state and operator commands
+
+- **Unreadable or malformed state files stop the boot.** A denylist, intent store, pseudonym key
+  store, ledger archive, DSR overlay or key file that is corrupt or cannot be read (for example,
+  bad permissions) now stops the node instead of being treated as absent or empty. An operator
+  command stops only for the stores it uses: `issue-token` does not check the content of the
+  denylist, for example. Malformed entries in the denylist, intent store or archive are rejected, and so is a
+  `dsr-state.json` with an unknown `schema_version`: its hashes used to be hashed again, which
+  re-exposed erased buyers. A TSA or S3 submission log that cannot be read also stops the boot; a
+  damaged line in it only resubmits that anchor.
+- **A damaged anchor file stops the boot.** A torn last line is reported as `anchor_torn_tail`; any
+  other damage as `anchor_corrupt`. The file sink also refuses to append to a damaged anchor file.
+  Copy `data` and `keys` with the node stopped before any repair.
+- **A volume with history and no ledger stops the boot.** If the denylist, intent store or ledger
+  archive has entries (or cannot be read) and there is no ledger, the node refuses to start
+  (`audit_history_missing`). Restore the complete `data` set from a consistent copy.
+- **Custom anchor sinks.** A sink set by `MCP_ANCHOR_SINK=<module>` must return in `readAll()` the
+  records it saved. The node re-reads each anchor to confirm it before trusting it and does not
+  boot if the record is missing. The optional methods `integrityIssue()` and `persistedHead()` are
+  available for diagnostics and for that confirmation.
+
+### Changed — boot reconciliation of intents
+
+- **Boot reconciliation with an inconsistent catalog.** An active intent whose family is still
+  granted to its buyer in `buyer_access` but is missing from `families` is now held, with a warning
+  that lists the ids, because the configuration is inconsistent; before, it was revoked. Holding it
+  is a temporary safeguard: it does not grant the buyer the family and does not make the intent
+  sellable. Fix the catalog, or set `MCP_FORCE_INTENT_RECONCILE=1` to revoke it. A grant removed
+  from `buyer_access` is still revoked.
+
+### Fixed — DSR restrictions no longer depend on the config
+
+- **A restriction (Art. 18) is kept when the buyer is not in `entitlements.json`.** Before, loading
+  `dsr-state.json` dropped it without a warning, and the next save removed it from the file: a
+  `restrict`, `unrestrict` or `suppress` of another buyer, or the migration of the old format at
+  boot or on any `dsr` command, `export` included. If the buyer came back to the config, the node
+  served them. Restrictions already lost this way cannot be recovered from the ledger: compare
+  `dsr-state.json` with your own record of requests and repeat the missing ones.
+- **`unrestrict` and `suppress` work on a restricted buyer that is not in the config.** Both remove
+  the plain id from `dsr-state.json`. `unrestrict` only lifts the restriction: access still depends
+  on `entitlements.json`, and the command's message now says so.
+
+### Fixed — verified start, shutdown anchor and recovery
+
+- **Verified opening before any write.** The node and the operator commands (`issue-token`,
+  `revoke-token`, `dsr`) read and verify the ledger, the anchor and the files the ledger proves must
+  exist before writing any data or key file. They use the same `MCP_ANCHOR_SINK` destination. If
+  that verification fails they exit with code 1 and leave the files as they were, except the owner
+  lease.
+  `issue-token` prints a token only after its audit record and local anchor are saved.
+- **First start and interrupted initialization.** A volume confirmed new gets an `anchoring` event
+  with `initialization: true` followed by the anchor. The first open writes no `restore` event. A
+  start interrupted between the two completes on the next boot.
+- **Boot and shutdown anchor.** The node does not listen until the boot anchor is saved and read
+  back locally. On `SIGTERM` or `SIGINT` it anchors the head locally if it still owns the state,
+  releases the lease and exits 0; if it has lost the lease it exits 1 without writing an anchor.
+  After `SIGKILL` there is no closing anchor: entries after the last anchor are checked by replaying
+  the chain, and the lease takes up to 20 s to become free.
+- **Anchor and lease limits.** Saving the local anchor mirror does not confirm submission to a TSA
+  or S3; pending records are retried at boot and on every anchor cycle. The node does not promise
+  durability across a power cut. The lease is a file with a clock, not a distributed lock: one node
+  per volume, on a filesystem that guarantees exclusive file creation. A process suspended for more
+  than 20 s loses the lease and exits; the orchestrator must restart it.
+- **`revoke-token` failure points.** If saving the denylist fails, the token is still valid after a
+  restart. If the command fails after that, the token is revoked but its audit record is missing:
+  fix the directory and run `revoke-token` again.
+- **Recovery guide and key path.** `docs/PUBLISHER-DEPLOYMENT.md` has a new section, "When the node
+  refuses to start", with the recovery table and what the node cannot detect. The key rotation
+  steps now name the real file, `keys/node-rs256.private.jwk.json`.
+- **Unsaved revocation.** An intent whose revocation could not be saved no longer gets a second
+  terminal audit event on a later pass.
+
 ## [0.12.0] — per-buyer replay, granted families, hardening
 
 Consolidates the changes since 0.11.1: replay detection scoped to the

@@ -143,6 +143,11 @@ The same pattern serves `gam-seller-admin revoke-token <token>` and
 `gam-seller-admin dsr <export|restrict|unrestrict|suppress> <buyer_id>`. Keep the stop short: the
 node is unavailable to buyers while it is stopped.
 
+Before writing any state or key file except the owner lease, the node and the operator commands
+verify the ledger, the anchor and the files the ledger proves must exist. If the node refuses to start, do not delete
+files: stop it, copy `data` and `keys` together, and follow
+[When the node refuses to start](../docs/PUBLISHER-DEPLOYMENT.md#when-the-node-refuses-to-start).
+
 ## What is still on the human side
 
 - **DNS + a host/VM** with ports 80/443 reachable (any cloud VM; buyers connect directly to Caddy on

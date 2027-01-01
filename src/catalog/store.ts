@@ -92,6 +92,11 @@ export class CatalogStore {
     return this.families.has(family_id);
   }
 
+  hasDanglingGrant(buyer_id: string, family_id: string): boolean {
+    const allowed = this.buyerAccess.get(buyer_id);
+    return allowed !== undefined && allowed.has(family_id) && !this.families.has(family_id);
+  }
+
   familyCount(): number {
     return this.families.size;
   }

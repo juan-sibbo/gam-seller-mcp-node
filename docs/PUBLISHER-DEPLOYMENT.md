@@ -297,12 +297,76 @@ URLs, unknown routes, denied `/metrics` requests, errors answered by the MCP SDK
 errors; bodies refused by Caddy never reach the node. Compute the per-minute rate in Prometheus,
 for example `rate(mcp_http_rejected_total[5m]) * 60`.
 
+## When the node refuses to start
+
+Before writing any data or key file, the node and the operator commands (`issue-token`,
+`revoke-token`, `dsr`) read and verify the ledger, the anchor and the files the ledger proves must
+exist. They use the same anchor destination set by `MCP_ANCHOR_SINK`. If a check fails, the process
+exits with code 1 and leaves the files as they were, except the owner lease. A later failure, such
+as a boot anchor that cannot be saved, also exits 1, but the `restore` event, a new key or a
+migrated DSR overlay may already be written; the next start verifies them. `issue-token` prints a
+token only after its audit record and local anchor are saved.
+
+The node does not listen until the boot anchor is saved and read back from disk. A volume is
+initialized only after it is confirmed new: the node appends an `anchoring` event with
+`initialization: true`, then writes the anchor. The first open writes no `restore` event. If the
+start stops between the two, the next boot completes the initialization.
+
+On `SIGTERM` or `SIGINT` the node anchors the head locally if it still owns the state, releases
+the lease and exits 0. If it has lost the lease, it exits 1 without writing an anchor. After
+`SIGKILL` there is no closing anchor: entries written after the last anchor are checked by replaying
+the chain, and the lease takes up to 20 s to become free.
+
+If `revoke-token` fails while saving the denylist, the token remains valid after a restart. If it
+fails after that point, the token is revoked but its audit record is missing: fix the state
+directory and run `revoke-token` again.
+
+Limits:
+
+- Saving the local anchor mirror does not confirm submission to a TSA or S3. The node retries
+  pending records at boot and on every anchor cycle.
+- The node does not promise durability across a power cut.
+- The lease is a file with a clock, not a distributed lock. Run one node per volume, on a filesystem
+  that guarantees exclusive file creation. A process suspended for more than 20 s loses the lease
+  and exits; the orchestrator must restart it.
+- A custom sink (`MCP_ANCHOR_SINK=<module>`) must return in `readAll()` every record it saved. The
+  node re-reads the last record to confirm the anchor and does not start if it does not appear. The
+  optional methods `integrityIssue()` and `persistedHead()` report damage to the stored history and
+  re-read the last record without side effects.
+
+### Recovering from a refused start
+
+Stop the node and copy `data` and `keys` complete before touching anything. Do not delete files to
+"fix" the start.
+
+The audit gate prints its reason in parentheses. `Corrupt ...` and `Cannot read ...` are store error
+messages.
+
+| Message | Meaning | Action |
+| --- | --- | --- |
+| `anchor_torn_tail` | The last line of the anchor file is incomplete (an interrupted write). That line was never a confirmed anchor. | With the copy made, remove only that incomplete last line and start the node. The node verifies the earlier anchors. |
+| `anchor_corrupt`, `anchored_prefix_mismatch`, `replay_failed_at_seq_N` | Content altered or damaged. | Restore `data` from a coherent copy and investigate. Do not edit the file or anchor it again. |
+| `anchored_entry_missing` | The ledger is missing or has fewer entries than the anchored ones. | Restore the complete set from the same copy. |
+| `no_anchor_but_non_empty_ledger` | There is history without an anchor. | Restore the complete set from the same copy. |
+| `audit_history_missing` | There are revocations, intents or an archive without a ledger. | Restore the complete set from the same copy. |
+| `denylist_missing`, `intent_store_missing`, `pseudonym_keys_missing`, `ledger_archive_missing` | The ledger proves that file existed. | Restore the complete set from the same copy. |
+| `genesis_not_persisted`, `genesis_anchor_not_persisted`, `ledger_not_persisted`, `anchor_not_persisted`, the boot anchor could not be saved | Directory space or permissions. | Fix the directory and repeat the command or start. |
+| `Corrupt ...` or `Cannot read ...` from the denylist, intents, pseudonyms, keys, archive, DSR overlay or TSA/S3 submission log | File permissions or content. | Fix the permissions. If the content is damaged, restore the complete set from the same copy. |
+
+The copy must include `data` and `keys` together and be taken with the node stopped. Restoring an
+older copy loses revocations, DSR restrictions and erasures made after it: repeat them before
+starting. The product has no command to accept a history that does not verify; doing so would be an
+operator decision that leaves the earlier evidence without value.
+
+The node cannot detect the disappearance of `dsr-state.json` (the ledger has no event for it) or of
+the private key (a new key is generated and issued tokens stop working).
+
 ## Rotating keys
 
-RS256 keys are stored in `keys/node.private.jwk.json` (gitignored). To rotate:
+RS256 keys are stored in `keys/node-rs256.private.jwk.json` (gitignored). To rotate:
 
 1. Stop the node
-2. Delete `keys/node.private.jwk.json`
+2. Delete `keys/node-rs256.private.jwk.json`
 3. Restart — a new key pair is generated automatically
 4. Outstanding tokens signed with the old key will fail validation; re-issue tokens to buyers
 
@@ -335,6 +399,19 @@ docker compose stop seller-mcp-node
 docker compose run --rm --no-deps seller-mcp-node gam-seller-dsr suppress <buyer_id>
 docker compose start seller-mcp-node
 ```
+
+Run the CLI with the same `MCP_CONFIG_DIR`, `MCP_DATA_DIR`, `MCP_KEYS_DIR` and anchor settings as
+the node. Without `MCP_CONFIG_DIR`, an npm install reads the bundled example config: restrictions
+and erasures already saved are kept, but `restrict` answers `NO-OP` for a buyer that is not in that
+example, and nothing is restricted. Read the message: a `NO-OP` also exits with code 0.
+
+Restrictions and erasures live in `dsr-state.json`, apart from `entitlements.json`. Removing a buyer
+from the config and adding them back later does not lift a restriction. `unrestrict` lifts it even
+if the buyer is not in the config, and grants nothing: access still depends on `entitlements.json`.
+
+Versions up to 0.12.0 could drop a restriction from `dsr-state.json` when the buyer was not in the
+config. The ledger does not record it. After upgrading, compare the file with your own record of
+requests and repeat the missing ones.
 
 To drive the toolkit programmatically from an installed package, import it from the built
 distribution (not `src/`, which is not shipped):
@@ -382,8 +459,10 @@ At boot the node revokes each active intent whose buyer is no longer granted its
 the ids to stderr so you can retract them from the handoff destination. It skips this when the
 catalog is the bundled demo one. It holds the intents of a buyer that is missing from `catalog.json`,
 because that usually means a typo in a buyer key: fix the key, or set `MCP_FORCE_INTENT_RECONCILE=1`
-when removing the buyer was intended. If the ledger cannot persist the revocations, the intents stay
-stored until a later boot.
+when removing the buyer was intended. It also holds, with a warning, the intents of a family that is
+granted in `buyer_access` but missing from `families`, a catalog error: add the family, or set
+`MCP_FORCE_INTENT_RECONCILE=1` to revoke them anyway. A grant removed from `buyer_access` is still
+revoked. If the ledger cannot persist the revocations, the intents stay stored until a later boot.
 
 ## Pilot road-readiness checklist
 
@@ -458,7 +537,8 @@ it in the optional `disclosure` block of `gam.json` (or `forecast.json`):
   1k, 2k, 5k, 10k… Only if you prefer to show less; it is your commercial choice.
 
 Other GAM figures — matched, possible and reserved units, which reflect other buyers' bookings —
-are never used, and the audit ledger records the decision, not volumes.
+are never used, and the audit ledger records the decision, not volumes. Each refresh cycle is
+recorded as a `forecast_cache_fill` event with pair counts only (ok, failed, skipped).
 
 **Describe your families like a media kit.** In `catalog.json`, each family can carry `formats`
 (creative sizes, e.g. `"300x250"`), `channel` (`"display"` or `"video"`) and `properties` (the

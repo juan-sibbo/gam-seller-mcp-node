@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, existsSync, statSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { loadDsrState, saveDsrState, validateDsrState } from "../src/policy/dsr-state.js";
+import { hashBuyerId, loadDsrState, saveDsrState, validateDsrState } from "../src/policy/dsr-state.js";
 import { EntitlementStore, type EntitlementsConfig } from "../src/policy/entitlements.js";
 import { AllowedSurface } from "../src/policy/types.js";
 
@@ -123,5 +123,145 @@ describe("EntitlementStore persistence (DSR overlay)", () => {
     store.remove("buyer-b");
     expect(existsSync(path)).toBe(false);
     expect(store.get("buyer-a")).toBeUndefined();
+  });
+});
+
+describe("restrictions are independent of the config", () => {
+  let dir: string;
+  let path: string;
+
+  const ONLY_A: EntitlementsConfig = { entitlements: [CONFIG.entitlements[0]] };
+
+  type DiskState = { schema_version?: number; suppressed: string[]; restricted: string[] };
+  const readDisk = (): DiskState => JSON.parse(readFileSync(path, "utf-8")) as DiskState;
+  const diskText = (): string => readFileSync(path, "utf-8");
+
+  const seedRestrictedB = (): void => {
+    writeFileSync(
+      path,
+      JSON.stringify({ schema_version: 1, suppressed: [], restricted: ["buyer-b"] }),
+      "utf-8"
+    );
+  };
+
+  const expectBStillDeniedWithFullConfig = (): void => {
+    const full = new EntitlementStore(CONFIG, path);
+    expect(full.get("buyer-b")).toBeUndefined();
+    expect(full.has("buyer-b")).toBe(false);
+    expect(full.isSuspended("buyer-b")).toBe(true);
+  };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "dsr-store-independent-"));
+    path = join(dir, "dsr-state.json");
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("keeps buyer-b restricted across suspend, reinstate and remove of buyer-a with ONLY_A", () => {
+    seedRestrictedB();
+    const suspendedStore = new EntitlementStore(ONLY_A, path);
+    expect(suspendedStore.suspend("buyer-a")).toBe(true);
+    expect(readDisk().restricted).toContain("buyer-a");
+    expect(readDisk().restricted).toContain("buyer-b");
+    expectBStillDeniedWithFullConfig();
+
+    seedRestrictedB();
+    const reinstatedStore = new EntitlementStore(ONLY_A, path);
+    expect(reinstatedStore.suspend("buyer-a")).toBe(true);
+    expect(reinstatedStore.reinstate("buyer-a")).toBe(true);
+    expect(readDisk().restricted).toContain("buyer-b");
+    expect(readDisk().restricted).not.toContain("buyer-a");
+    expectBStillDeniedWithFullConfig();
+
+    seedRestrictedB();
+    const removedStore = new EntitlementStore(ONLY_A, path);
+    expect(removedStore.remove("buyer-a")).toBe(true);
+    expect(readDisk().restricted).toContain("buyer-b");
+    expect(readDisk().suppressed).toContain(hashBuyerId("buyer-a"));
+    expectBStillDeniedWithFullConfig();
+  });
+
+  it("migrates a legacy overlay with ONLY_A without dropping buyer-b", () => {
+    writeFileSync(
+      path,
+      JSON.stringify({ suppressed: ["buyer-x"], restricted: ["buyer-b"] }),
+      "utf-8"
+    );
+
+    new EntitlementStore(ONLY_A, path);
+
+    const disk = readDisk();
+    expect(disk.schema_version).toBe(1);
+    expect(disk.suppressed).toEqual([hashBuyerId("buyer-x")]);
+    expect(disk.restricted).toEqual(["buyer-b"]);
+    expect(diskText()).not.toContain("buyer-x");
+    expectBStillDeniedWithFullConfig();
+  });
+
+  it("reinstate with ONLY_A lifts the restriction without granting access", () => {
+    seedRestrictedB();
+    const store = new EntitlementStore(ONLY_A, path);
+    expect(store.reinstate("buyer-b")).toBe(true);
+    expect(readDisk().restricted).not.toContain("buyer-b");
+    expect(store.get("buyer-b")).toBeUndefined();
+    expect(store.has("buyer-b")).toBe(false);
+
+    const full = new EntitlementStore(CONFIG, path);
+    expect(full.get("buyer-b")).toBeDefined();
+  });
+
+  it("remove with ONLY_A hashes buyer-b and keeps it denied with full config", () => {
+    seedRestrictedB();
+    const store = new EntitlementStore(ONLY_A, path);
+    store.remove("buyer-b");
+    expect(diskText()).not.toContain("buyer-b");
+    expect(readDisk().suppressed).toContain(hashBuyerId("buyer-b"));
+
+    const full = new EntitlementStore(CONFIG, path);
+    expect(full.get("buyer-b")).toBeUndefined();
+    expect(full.isSuspended("buyer-b")).toBe(false);
+  });
+
+  it("remove of a restricted buyer that is also granted returns true and removes it from disk", () => {
+    seedRestrictedB();
+    const store = new EntitlementStore(CONFIG, path);
+    expect(store.remove("buyer-b")).toBe(true);
+    expect(diskText()).not.toContain("buyer-b");
+
+    const reloaded = new EntitlementStore(CONFIG, path);
+    expect(reloaded.get("buyer-b")).toBeUndefined();
+  });
+
+  it("suspend of a suppressed granted buyer returns false and writes no raw id; unknown writes nothing", () => {
+    writeFileSync(
+      path,
+      JSON.stringify({ schema_version: 1, suppressed: [hashBuyerId("buyer-a")], restricted: [] }),
+      "utf-8"
+    );
+    const store = new EntitlementStore(CONFIG, path);
+    expect(store.suspend("buyer-a")).toBe(false);
+    expect(diskText()).not.toContain("buyer-a");
+
+    const before = readFileSync(path);
+    expect(store.suspend("unknown-buyer")).toBe(false);
+    expect(readFileSync(path).equals(before)).toBe(true);
+  });
+
+  it("keeps both buyers restricted while config membership changes (restrict A, drop A, restrict B, re-add A)", () => {
+    const ONLY_B: EntitlementsConfig = { entitlements: [CONFIG.entitlements[1]] };
+    const first = new EntitlementStore(CONFIG, path);
+    expect(first.suspend("buyer-a")).toBe(true);
+
+    const withoutA = new EntitlementStore(ONLY_B, path);
+    expect(withoutA.suspend("buyer-b")).toBe(true);
+
+    const full = new EntitlementStore(CONFIG, path);
+    expect(full.get("buyer-a")).toBeUndefined();
+    expect(full.get("buyer-b")).toBeUndefined();
+    expect(full.isSuspended("buyer-a")).toBe(true);
+    expect(full.isSuspended("buyer-b")).toBe(true);
   });
 });

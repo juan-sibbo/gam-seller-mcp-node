@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -124,5 +124,46 @@ describe("S3 Object Lock anchor sink (C-08)", () => {
 
   it("createS3AnchorSinkFromEnv fails closed when MCP_S3_BUCKET is absent", async () => {
     await expect(createS3AnchorSinkFromEnv({})).rejects.toThrow(/requires MCP_S3_BUCKET/i);
+  });
+
+  it("persistedHead/integrityIssue delegate to the local mirror after a successful append", () => {
+    const { putter } = fakePutter();
+    const sink = new S3ObjectLockAnchorSink({ putter, recordsPath, manifestPath });
+    const record = rec(0);
+    sink.append(record);
+    expect(sink.integrityIssue()).toBeNull();
+    expect(sink.persistedHead()).toEqual(record);
+  });
+
+  it("detects a torn mirror, does not write to it, and does not queue a new record", async () => {
+    const first = rec(0);
+    const torn = JSON.stringify(first) + "\n" + '{"seq":1,"head_hash":"tor';
+    writeFileSync(recordsPath, torn, "utf-8");
+    const { putter, puts } = fakePutter();
+    const sink = new S3ObjectLockAnchorSink({ putter, recordsPath, manifestPath });
+
+    expect(sink.integrityIssue()).toBe("anchor_torn_tail");
+    expect(sink.persistedHead()).toBeUndefined();
+    sink.append(rec(1));
+    expect(readFileSync(recordsPath, "utf-8")).toBe(torn);
+    expect(sink.isHealthy()).toBe(false);
+
+    await sink.reconcile();
+    expect(puts).toHaveLength(0);
+  });
+
+  it("does not queue for S3 when the local mirror could not persist the record", async () => {
+    const blockedParent = join(dir, "blocked");
+    const blockedRecords = join(blockedParent, "records.jsonl");
+    const { putter, puts } = fakePutter();
+    const sink = new S3ObjectLockAnchorSink({ putter, recordsPath: blockedRecords, manifestPath });
+    writeFileSync(blockedParent, "x");
+
+    sink.append(rec(0));
+    expect(sink.isHealthy()).toBe(false);
+    expect(sink.persistedHead()).toBeUndefined();
+
+    await sink.reconcile();
+    expect(puts).toHaveLength(0);
   });
 });

@@ -1,8 +1,7 @@
-import { readFileSync, appendFileSync, mkdirSync } from "fs";
-import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
 import { AppendOnlyFileAnchorSink, DEV_ANCHOR_PATH, type AnchorRecord, type AnchorSink } from "./anchor.js";
+import { appendReceipt, readSubmittedSeqs } from "./receipt-log.js";
 
 // S3 Object Lock timestamping AnchorSink (C-08, issue #85). Each anchored head-hash is written as
 // its own object to a bucket with Object Lock in COMPLIANCE mode + a retain-until date. In that
@@ -53,7 +52,7 @@ export class S3ObjectLockAnchorSink implements AnchorSink {
   private readonly manifestPath: string;
   private readonly now: () => Date;
   private readonly durability = new DurabilityHealth("anchor-s3", "S3 anchor objects");
-  private readonly putSeqs = new Set<number>();
+  private readonly putSeqs: Set<number>;
   private pending: AnchorRecord[] = [];
 
   constructor(cfg: S3AnchorSinkConfig) {
@@ -63,18 +62,32 @@ export class S3ObjectLockAnchorSink implements AnchorSink {
     this.mirror = new AppendOnlyFileAnchorSink(cfg.recordsPath ?? DEV_ANCHOR_PATH);
     this.manifestPath = cfg.manifestPath ?? dataPath("anchor-s3-manifest.jsonl");
     this.now = cfg.now ?? (() => new Date());
-    this.loadManifest();
+    this.putSeqs = readSubmittedSeqs(this.manifestPath);
   }
 
   append(record: AnchorRecord): void {
     this.mirror.append(record); // sync local durability + readAll source
-    this.pending.push(record); // queued for the S3 PUT in reconcile()
+    const mirrored = this.mirror.persistedHead();
+    // Queue for the S3 PUT only when the local mirror confirmed the record. Saving the mirror is
+    // local durability, NOT remote confirmation: the Object Lock PUT obligation is still fulfilled
+    // by reconcile().
+    if (mirrored && mirrored.seq === record.seq && mirrored.head_hash === record.head_hash) {
+      this.pending.push(record);
+    }
   }
 
   readAll(): AnchorRecord[] {
     const records = this.mirror.readAll();
     this.pending = records.filter((r) => !this.putSeqs.has(r.seq));
     return records;
+  }
+
+  integrityIssue(): string | null {
+    return this.mirror.integrityIssue();
+  }
+
+  persistedHead(): AnchorRecord | undefined {
+    return this.mirror.persistedHead();
   }
 
   isHealthy(): boolean {
@@ -109,27 +122,8 @@ export class S3ObjectLockAnchorSink implements AnchorSink {
       retain_until: retainUntil.toISOString(),
       put_at: this.now().toISOString(),
     };
-    mkdirSync(dirname(this.manifestPath), { recursive: true });
-    appendFileSync(this.manifestPath, JSON.stringify(line) + "\n", "utf-8");
+    appendReceipt(this.manifestPath, line);
     this.putSeqs.add(record.seq);
-  }
-
-  private loadManifest(): void {
-    let raw: string;
-    try {
-      raw = readFileSync(this.manifestPath, "utf-8");
-    } catch {
-      return; // nothing put yet
-    }
-    for (const line of raw.split("\n")) {
-      const t = line.trim();
-      if (t === "") continue;
-      try {
-        this.putSeqs.add((JSON.parse(t) as ManifestLine).seq);
-      } catch {
-        break; // torn trailing line
-      }
-    }
   }
 }
 

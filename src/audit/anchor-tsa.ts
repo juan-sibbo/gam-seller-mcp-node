@@ -1,8 +1,7 @@
-import { readFileSync, appendFileSync, mkdirSync } from "fs";
-import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
 import { AppendOnlyFileAnchorSink, DEV_ANCHOR_PATH, type AnchorRecord, type AnchorSink } from "./anchor.js";
+import { appendReceipt, readSubmittedSeqs } from "./receipt-log.js";
 
 // RFC 3161 timestamping AnchorSink (C-08, issue #85). Each anchored head-hash is submitted to a
 // Time-Stamp Authority, which returns a signed timestamp token (TSR) attesting "this hash existed
@@ -88,7 +87,7 @@ export class TsaAnchorSink implements AnchorSink {
   private readonly tokensPath: string;
   private readonly fetchImpl: typeof fetch;
   private readonly durability = new DurabilityHealth("anchor-tsa", "TSA anchor tokens");
-  private readonly tokenedSeqs = new Set<number>();
+  private readonly tokenedSeqs: Set<number>;
   private pending: AnchorRecord[] = [];
 
   constructor(cfg: TsaAnchorSinkConfig) {
@@ -96,12 +95,18 @@ export class TsaAnchorSink implements AnchorSink {
     this.mirror = new AppendOnlyFileAnchorSink(cfg.recordsPath ?? DEV_ANCHOR_PATH);
     this.tokensPath = cfg.tokensPath ?? dataPath("anchor-tsa-tokens.jsonl");
     this.fetchImpl = cfg.fetchImpl ?? fetch;
-    this.loadTokens();
+    this.tokenedSeqs = readSubmittedSeqs(this.tokensPath);
   }
 
   append(record: AnchorRecord): void {
     this.mirror.append(record); // sync local durability + readAll source
-    this.pending.push(record); // queued for external timestamping in reconcile()
+    const mirrored = this.mirror.persistedHead();
+    // Queue for external timestamping only when the local mirror confirmed the record. Saving the
+    // mirror is local durability, NOT remote confirmation: the TSA submission obligation is still
+    // fulfilled by reconcile().
+    if (mirrored && mirrored.seq === record.seq && mirrored.head_hash === record.head_hash) {
+      this.pending.push(record);
+    }
   }
 
   readAll(): AnchorRecord[] {
@@ -110,6 +115,14 @@ export class TsaAnchorSink implements AnchorSink {
     // obligation to timestamp it survives a restart.
     this.pending = records.filter((r) => !this.tokenedSeqs.has(r.seq));
     return records;
+  }
+
+  integrityIssue(): string | null {
+    return this.mirror.integrityIssue();
+  }
+
+  persistedHead(): AnchorRecord | undefined {
+    return this.mirror.persistedHead();
   }
 
   isHealthy(): boolean {
@@ -166,27 +179,8 @@ export class TsaAnchorSink implements AnchorSink {
       tsr_b64: tsr.toString("base64"),
       obtained_at: new Date().toISOString(),
     };
-    mkdirSync(dirname(this.tokensPath), { recursive: true });
-    appendFileSync(this.tokensPath, JSON.stringify(line) + "\n", "utf-8");
+    appendReceipt(this.tokensPath, line);
     this.tokenedSeqs.add(record.seq);
-  }
-
-  private loadTokens(): void {
-    let raw: string;
-    try {
-      raw = readFileSync(this.tokensPath, "utf-8");
-    } catch {
-      return; // no tokens yet
-    }
-    for (const line of raw.split("\n")) {
-      const t = line.trim();
-      if (t === "") continue;
-      try {
-        this.tokenedSeqs.add((JSON.parse(t) as TokenLine).seq);
-      } catch {
-        break; // torn trailing line
-      }
-    }
   }
 }
 

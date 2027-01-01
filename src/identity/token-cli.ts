@@ -6,15 +6,25 @@
 //
 // Both actions write the persistent stores (ledger + anchor, and the denylist for revocation), so
 // callers MUST hold the owner lease (src/owner-lease.ts) — see src/admin/cli.ts.
+//
+// Before writing anything they open the audit volume through openVerifiedAudit(), which fails
+// closed on a suspect ledger/anchor instead of appending to an untrustworthy chain. Anchors go to
+// the operator-selected destination (MCP_ANCHOR_SINK, same resolver as the server), and a failed
+// save rejects the action — a token is never returned and a revocation is never reported as done
+// unless its durable state was saved. Writing the local anchor mirror does not confirm external
+// submission (TSA/S3): the node reconciles pending anchors to the external store on boot.
 
 import { loadOrCreateKeyPair } from "./keystore.js";
 import { TokenIssuer } from "./issuer.js";
 import { BUYER_AUD } from "./types.js";
 import { Denylist, DEV_DENYLIST_PATH } from "./denylist.js";
 import { recordTokenIssuance, recordTokenRevocation } from "./token-audit.js";
-import { AuditLedger, DEV_LEDGER_PATH } from "../audit/ledger.js";
-import { HeadHashAnchor, DEV_ANCHOR_PATH } from "../audit/anchor.js";
-import { PseudonymService, DEV_PSEUDONYM_KEYS_PATH } from "../audit/pseudonym.js";
+import {
+  openVerifiedAudit,
+  ensureGenesisAnchor,
+  anchorLedgerHead,
+} from "../audit/open.js";
+import { OwnerLeaseLostError } from "../owner-lease.js";
 
 export interface IssuedToken {
   token: string;
@@ -29,37 +39,58 @@ export interface RevokedToken {
   denylistSize: number;
 }
 
-function persistentLedger(): AuditLedger {
-  return new AuditLedger(DEV_LEDGER_PATH, new PseudonymService(DEV_PSEUDONYM_KEYS_PATH));
-}
-
-// Anchor the new head so the server's fail-closed startup integrity check verifies clean. We
-// anchor the head directly (no trailing ANCHORING event) so latestAnchor.head_hash ===
-// ledger.headHash() and verifyAfterRestore passes; the server's own anchorHead then no-ops on
-// this head. See issue #73.
-function anchorHead(ledger: AuditLedger): void {
-  new HeadHashAnchor(DEV_ANCHOR_PATH).anchor(ledger.headHash(), ledger.headSeq());
-}
-
 // Mint an RS256 buyer token (sub = buyer_id, aud = seller-mcp-node) with the node's persistent
 // keypair, so the running node accepts it immediately, and audit the issuance (v0.6 hardening C).
+// Verified audit first, then keys, genesis, issuance, durability checks and the head anchor.
 export async function issueBuyerToken(buyerId: string): Promise<IssuedToken> {
+  const audit = await openVerifiedAudit();
+  const { ledger, anchor, pseudonyms } = audit;
+  // The key first: a corrupt one must refuse the command before a new volume is initialized.
   const keyPair = await loadOrCreateKeyPair();
+  ensureGenesisAnchor(ledger, anchor);
   const { token, claims } = await new TokenIssuer(keyPair.privateKey).issue(buyerId, BUYER_AUD);
-  const ledger = persistentLedger();
   recordTokenIssuance(ledger, { buyer_id: buyerId, jti: claims.jti, aud: claims.aud, exp: claims.exp });
-  anchorHead(ledger);
+  if (!pseudonyms.isPersistenceHealthy()) {
+    throw new Error(
+      "[issue] the token issuance could not be saved — the pseudonym key store is degraded; fix the state directory and retry."
+    );
+  }
+  // Local anchor mirror only; external submission (TSA/S3) is reconciled by the node on boot.
+  anchorLedgerHead(ledger, anchor);
   return { token, jti: claims.jti, aud: claims.aud, exp: claims.exp };
 }
 
 // Add a jti to the durable denylist, which prevails over a valid signature, and audit it. The
 // entry is kept only until the token would have expired naturally. buyerId is known only when
 // revoking from the token itself (its sub).
-export function revokeBuyerToken(jti: string, expiresAtMs: number, buyerId?: string): RevokedToken {
+export async function revokeBuyerToken(
+  jti: string,
+  expiresAtMs: number,
+  buyerId?: string
+): Promise<RevokedToken> {
+  const audit = await openVerifiedAudit();
+  const { ledger, anchor, pseudonyms } = audit;
+  // Strict read: a corrupt/unreadable denylist must fail before anything is written.
   const denylist = new Denylist(DEV_DENYLIST_PATH);
+  ensureGenesisAnchor(ledger, anchor);
   denylist.add(jti, expiresAtMs);
-  const ledger = persistentLedger();
-  recordTokenRevocation(ledger, { jti, expires_at_ms: expiresAtMs, buyer_id: buyerId });
-  anchorHead(ledger);
+  if (!denylist.isPersistenceHealthy()) {
+    throw new Error(
+      "[revoke] the revocation could not be saved — the token is STILL VALID after a restart. Fix the state directory and retry."
+    );
+  }
+  try {
+    recordTokenRevocation(ledger, { jti, expires_at_ms: expiresAtMs, buyer_id: buyerId });
+    if (!pseudonyms.isPersistenceHealthy()) {
+      throw new Error("pseudonym key store is degraded");
+    }
+    // Local anchor mirror only; external submission (TSA/S3) is reconciled by the node on boot.
+    anchorLedgerHead(ledger, anchor);
+  } catch (err) {
+    if (err instanceof OwnerLeaseLostError) throw err;
+    throw new Error(
+      "[revoke] the token is revoked, but its audit record could not be saved — fix the state directory and run the command again."
+    );
+  }
   return { jti, expiresAtMs, denylistSize: denylist.size() };
 }

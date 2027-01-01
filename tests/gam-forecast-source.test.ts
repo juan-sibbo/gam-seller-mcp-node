@@ -19,7 +19,8 @@ import {
 import { ForecastEngine, FORECAST_BUCKET } from "../src/forecast/engine.js";
 import { GAM_OAUTH_SCOPE, GOOGLE_TOKEN_URL, ServiceAccountTokenProvider, type FetchLike } from "../src/gam/auth.js";
 import { GamApiError, GamSoapClient, firstTagText, xmlEscape } from "../src/gam/soap.js";
-import { buildServer } from "../src/server.js";
+import { buildServer, refreshGamSnapshot } from "../src/server.js";
+import { EventClass } from "../src/audit/event.js";
 import { generateDevKeyPair } from "../src/identity/jwk.js";
 import { TokenIssuer } from "../src/identity/issuer.js";
 import { TokenValidator } from "../src/identity/validator.js";
@@ -220,6 +221,33 @@ describe("GamForecastSource snapshot", () => {
     const report = await makeSource(fetchImpl).refresh();
     expect(report.ok).toBe(0);
     expect(report.errors).toEqual(["fetch failed (ETIMEDOUT)"]);
+  });
+});
+
+describe("snapshot fill audit (FORECAST_CACHE_FILL)", () => {
+  const fills = (ledger: ReturnType<typeof createMemoryLedger>) =>
+    ledger.allEntries().filter((e) => e.event_class === EventClass.FORECAST_CACHE_FILL);
+
+  it("records each fill cycle with pair counts only", async () => {
+    const ledger = createMemoryLedger();
+    const source = makeSource(fakeGoogle(() => 5_000_000).fetchImpl, () => NOW, ["2026-09", "2026-10"]);
+
+    await refreshGamSnapshot(source, ledger, "initial");
+    await refreshGamSnapshot(source, ledger, "refresh");
+
+    expect(fills(ledger).map((e) => e.payload)).toEqual([
+      { cycle: "initial", ok: 2, failed: 0, skipped: 2 },
+      { cycle: "refresh", ok: 2, failed: 0, skipped: 2 },
+    ]);
+    expect(JSON.stringify(ledger.allEntries())).not.toContain("5000000");
+  });
+
+  it("records a failed cycle without the GAM fault text", async () => {
+    const ledger = createMemoryLedger();
+    await refreshGamSnapshot(makeSource(fakeGoogle(() => "fault").fetchImpl), ledger, "refresh");
+
+    expect(fills(ledger).map((e) => e.payload)).toEqual([{ cycle: "refresh", ok: 0, failed: 4, skipped: 0 }]);
+    expect(JSON.stringify(ledger.allEntries())).not.toContain("PERMISSION_DENIED");
   });
 });
 

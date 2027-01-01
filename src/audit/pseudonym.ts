@@ -4,6 +4,7 @@ import { restrictToOwner } from "../owner-only.js";
 import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
+import { assertStateOwned } from "../state-guard.js";
 
 // Buyer pseudonymization for the audit ledger — gdpr-analysis §Q1.2 + acts A1 (05/07/26).
 //
@@ -44,6 +45,34 @@ interface KeyRecord {
 interface KeyStore {
   version: 2;
   keys: Record<string, KeyRecord>; // buyer_id → record
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function isHexKey(v: unknown): v is string {
+  return (
+    typeof v === "string" &&
+    v.length > 0 &&
+    v.length % 2 === 0 &&
+    /^[0-9a-fA-F]+$/.test(v)
+  );
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" ? code : "unknown";
+}
+
+function corruptKeyStore(path: string, reason: string): Error {
+  return new Error(
+    `[pseudonym] Corrupt key store at ${path} — refusing to start (fail-closed). Cause: ${reason}`
+  );
 }
 
 export class PseudonymService {
@@ -137,27 +166,59 @@ export class PseudonymService {
   // pre-existing key and destroy legitimate audit linkability (decision §2).
   private load(): void {
     if (!this.persistPath) return;
+    let raw: string;
     try {
-      const raw = readFileSync(this.persistPath, "utf-8");
-      restrictToOwner(this.persistPath);
-      const parsed = JSON.parse(raw) as { version?: number; keys: Record<string, unknown> };
-      const now = Date.now();
-      for (const [buyerId, value] of Object.entries(parsed.keys)) {
-        if (typeof value === "string") {
-          // Legacy schema: bare hex. Start the inactivity clock fresh at load time.
-          this.keys.set(buyerId, { key: value, created_at: now, last_used_at: now });
-        } else {
-          const record = value as KeyRecord;
-          this.keys.set(buyerId, {
-            key: record.key,
-            created_at: record.created_at ?? now,
-            last_used_at: record.last_used_at ?? now,
-          });
-        }
+      raw = readFileSync(this.persistPath, "utf-8");
+    } catch (err) {
+      if (errorCode(err) === "ENOENT") {
+        return; // No key store yet — start fresh (keys are created lazily)
       }
-    } catch {
-      // No key store yet — start fresh (keys are created lazily)
+      throw new Error(
+        `[pseudonym] Cannot read key store at ${this.persistPath} (${errorCode(err)}) — refusing to start (fail-closed)`
+      );
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw corruptKeyStore(this.persistPath, "invalid JSON");
+    }
+    if (!isRecord(parsed)) throw corruptKeyStore(this.persistPath, "invalid structure");
+    const version = parsed.version;
+    if (version !== undefined && version !== 2) {
+      throw corruptKeyStore(this.persistPath, "invalid structure");
+    }
+    const keys = parsed.keys;
+    if (!isRecord(keys)) throw corruptKeyStore(this.persistPath, "invalid structure");
+    const now = Date.now();
+    const loaded = new Map<string, KeyRecord>();
+    for (const [buyerId, value] of Object.entries(keys)) {
+      if (typeof value === "string") {
+        if (!isHexKey(value)) throw corruptKeyStore(this.persistPath, "invalid structure");
+        // Legacy schema: bare hex. Start the inactivity clock fresh at load time.
+        loaded.set(buyerId, { key: value, created_at: now, last_used_at: now });
+      } else if (isRecord(value)) {
+        const key = value.key;
+        const createdAt = value.created_at;
+        const lastUsedAt = value.last_used_at;
+        if (!isHexKey(key)) throw corruptKeyStore(this.persistPath, "invalid structure");
+        if (createdAt !== undefined && !isFiniteNumber(createdAt)) {
+          throw corruptKeyStore(this.persistPath, "invalid structure");
+        }
+        if (lastUsedAt !== undefined && !isFiniteNumber(lastUsedAt)) {
+          throw corruptKeyStore(this.persistPath, "invalid structure");
+        }
+        loaded.set(buyerId, {
+          key,
+          created_at: createdAt === undefined ? now : createdAt,
+          last_used_at: lastUsedAt === undefined ? now : lastUsedAt,
+        });
+      } else {
+        throw corruptKeyStore(this.persistPath, "invalid structure");
+      }
+    }
+    for (const [buyerId, record] of loaded) this.keys.set(buyerId, record);
+    restrictToOwner(this.persistPath);
   }
 
   // True while every disk write has succeeded; false once a persist has failed (see save()).
@@ -168,6 +229,7 @@ export class PseudonymService {
 
   private save(): void {
     if (!this.persistPath) return;
+    assertStateOwned();
     try {
       mkdirSync(dirname(this.persistPath), { recursive: true });
       const store: KeyStore = { version: 2, keys: Object.fromEntries(this.keys) };

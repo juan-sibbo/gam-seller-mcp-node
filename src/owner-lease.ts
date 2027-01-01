@@ -3,6 +3,7 @@ import { randomUUID } from "crypto";
 import { hostname } from "os";
 import { dirname } from "path";
 import { dataPath } from "./config/paths.js";
+import { setStateGuard } from "./state-guard.js";
 
 // Single state owner (owner lease). Every file-backed store (ledger, anchor, denylist, pseudonym
 // keys, intents, DSR overlay) loads its file once and then rewrites it from memory. Two processes
@@ -18,6 +19,10 @@ import { dataPath } from "./config/paths.js";
 // containers sharing only the volume, where a pid means nothing. A holder that dies without
 // releasing (SIGKILL, host crash) leaves a lease whose heartbeat stops; after LEASE_STALE_MS it
 // can be taken over, so a crashed node restarts without manual cleanup.
+//
+// Limit: this is a clock-based file lease, not distributed consensus. A minimum window remains
+// between the ownership check and each disk write; stores call assertStateOwned() right before
+// writing, which narrows but cannot eliminate that window in the absence of fencing tokens.
 
 export const OWNER_LEASE_FILE = ".owner.lease";
 export const LEASE_HEARTBEAT_MS = 5_000;
@@ -46,6 +51,8 @@ export interface OwnerLeaseOptions {
   path?: string;
   now?: () => number;
   staleMs?: number;
+  // Test hook for withOwnerLease: replaces the default process.exit(1) when ownership is lost.
+  onLost?: () => void;
 }
 
 export class OwnerLeaseHeldError extends Error {
@@ -63,6 +70,26 @@ export class OwnerLeaseHeldError extends Error {
     );
     this.name = "OwnerLeaseHeldError";
   }
+}
+
+export class OwnerLeaseLostError extends Error {
+  constructor() {
+    super("state directory is no longer owned by this process");
+    this.name = "OwnerLeaseLostError";
+  }
+}
+
+function isLeaseRecord(v: unknown): v is LeaseRecord {
+  if (typeof v !== "object" || v === null) return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.holder_id === "string" &&
+    (r.kind === "server" || r.kind === "cli") &&
+    typeof r.pid === "number" &&
+    typeof r.host === "string" &&
+    typeof r.heartbeat_at === "string" &&
+    !Number.isNaN(Date.parse(r.heartbeat_at))
+  );
 }
 
 function isDeadPredecessor(lease: LeaseRecord): boolean {
@@ -117,10 +144,12 @@ export class OwnerLease {
     throw new Error(`[lease] could not acquire ${this.path}`);
   }
 
-  // Refresh the heartbeat. Returns false if the lease is no longer ours (removed or replaced by a
-  // takeover) — the caller must stop writing state immediately.
+  // Refresh the heartbeat. Returns false if this owner's lease has expired (using the same rule
+  // contenders use to take it over, even if the file is still ours) or if it is no longer ours
+  // (removed or replaced by a takeover) — the caller must stop writing state immediately.
   renew(): boolean {
     if (!this.record) return false;
+    if (this.isExpired(this.record)) return false;
     const current = this.read();
     if (!current || current.holder_id !== this.record.holder_id) return false;
     const renewed = { ...this.record, heartbeat_at: new Date(this.now()).toISOString() };
@@ -131,8 +160,9 @@ export class OwnerLease {
     return true;
   }
 
-  // Renew on a timer; onLost fires (once) if ownership is gone. unref'd: the heartbeat alone must
-  // never keep a finished process alive.
+  // Renew on a timer; onLost fires (once) when ownership is gone or the lease expires after
+  // failed heartbeats. Read errors count the same as write errors: keep retrying only until the
+  // lease expires. unref'd: the heartbeat alone must never keep a finished process alive.
   startHeartbeat(onLost: () => void, intervalMs: number = LEASE_HEARTBEAT_MS): void {
     this.stopHeartbeat();
     this.timer = setInterval(() => {
@@ -140,7 +170,11 @@ export class OwnerLease {
       try {
         owned = this.renew();
       } catch (err) {
-        process.stderr.write(`[lease] heartbeat write failed: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[lease] heartbeat failed: ${err instanceof Error ? err.message : String(err)}\n`);
+        if (this.record && this.isExpired(this.record)) {
+          this.stopHeartbeat();
+          onLost();
+        }
         return; // transient disk error: keep trying until the lease goes stale
       }
       if (!owned) {
@@ -156,7 +190,8 @@ export class OwnerLease {
     this.timer = null;
   }
 
-  // Remove the lease only if it is still ours — never delete another holder's lease.
+  // Remove the lease only if it is still ours — never delete another holder's lease. Our own
+  // lease is removed even if it has expired.
   release(): void {
     this.stopHeartbeat();
     if (!this.record) return;
@@ -172,8 +207,27 @@ export class OwnerLease {
     this.record = null;
   }
 
+  // True only while our last written heartbeat is not stale and the file on disk still carries
+  // our holder_id. Any read error means we cannot prove ownership, so it returns false.
   holds(): boolean {
-    return this.record !== null;
+    if (!this.record) return false;
+    if (this.isExpired(this.record)) return false;
+    try {
+      const current = this.read();
+      return current !== null && current.holder_id === this.record.holder_id;
+    } catch {
+      return false;
+    }
+  }
+
+  // Throw OwnerLeaseLostError if the state directory is no longer ours. Called before writes and
+  // after an operator command so a lost lease can never report success.
+  assertOwned(): void {
+    if (!this.holds()) throw new OwnerLeaseLostError();
+  }
+
+  private isExpired(record: LeaseRecord): boolean {
+    return this.now() - Date.parse(record.heartbeat_at) > this.staleMs;
   }
 
   private read(): LeaseRecord | null {
@@ -185,11 +239,13 @@ export class OwnerLease {
       throw err;
     }
     try {
-      return JSON.parse(raw) as LeaseRecord;
+      const parsed: unknown = JSON.parse(raw);
+      if (isLeaseRecord(parsed)) return parsed;
     } catch {
-      // A torn/corrupt lease cannot prove a live owner: treat it as stale so a restart recovers.
-      return { holder_id: "corrupt", kind: "server", pid: 0, host: "unknown", acquired_at: "", heartbeat_at: new Date(0).toISOString() };
+      // Not JSON: same as an unusable record, below.
     }
+    // A torn/corrupt lease cannot prove a live owner: treat it as stale so a restart recovers.
+    return { holder_id: "corrupt", kind: "server", pid: 0, host: "unknown", acquired_at: "", heartbeat_at: new Date(0).toISOString() };
   }
 
   // Remove a stale lease so the O_EXCL create can arbitrate. Re-check right before the unlink
@@ -209,18 +265,30 @@ export class OwnerLease {
   }
 }
 
-// Run an operator command as the state owner: acquire, run, always release. Throws
-// OwnerLeaseHeldError (before touching any store) if the node or another command owns the state.
-export async function withOwnerLease<T>(fn: () => T | Promise<T>, options: OwnerLeaseOptions = {}): Promise<T> {
+// Run an operator command as the state owner: acquire, install the state guard, run, verify
+// ownership still held, always release. Throws OwnerLeaseHeldError (before touching any store)
+// if the node or another command owns the state, and OwnerLeaseLostError if ownership is lost
+// mid-command (even if the action returned successfully).
+export async function withOwnerLease<T>(
+  fn: (lease: OwnerLease) => T | Promise<T>,
+  options: OwnerLeaseOptions = {}
+): Promise<T> {
   const lease = new OwnerLease(options);
   lease.acquire("cli");
-  lease.startHeartbeat(() => {
-    process.stderr.write("[lease] FATAL: lost ownership of the state directory mid-command — aborting.\n");
-    process.exit(1);
-  });
   try {
-    return await fn();
+    setStateGuard(() => lease.assertOwned());
+    lease.startHeartbeat(
+      options.onLost ??
+        (() => {
+          process.stderr.write("[lease] FATAL: lost ownership of the state directory mid-command — aborting.\n");
+          process.exit(1);
+        })
+    );
+    const result = await fn(lease);
+    lease.assertOwned();
+    return result;
   } finally {
+    setStateGuard(null);
     lease.release();
   }
 }
@@ -228,17 +296,23 @@ export async function withOwnerLease<T>(fn: () => T | Promise<T>, options: Owner
 export const EXIT_STATE_OWNED = 3;
 
 // CLI entry helper: run `action` as the state owner and map a refusal to EXIT_STATE_OWNED with an
-// actionable message. Shared by every operator bin so they refuse identically.
+// actionable message. A command that loses ownership mid-run is ABORTED and exits 1 because its
+// writes may be partially applied. Shared by every operator bin so they refuse identically.
 export async function runAsStateOwner(
-  action: () => number | Promise<number>,
-  err: (line: string) => void = (line) => void process.stderr.write(line)
+  action: (lease: OwnerLease) => number | Promise<number>,
+  err: (line: string) => void = (line) => void process.stderr.write(line),
+  options: OwnerLeaseOptions = {}
 ): Promise<number> {
   try {
-    return await withOwnerLease(action);
+    return await withOwnerLease(action, options);
   } catch (e) {
     if (e instanceof OwnerLeaseHeldError) {
       err(`[admin] REFUSED — ${e.message}\n`);
       return EXIT_STATE_OWNED;
+    }
+    if (e instanceof OwnerLeaseLostError) {
+      err(`[admin] ABORTED — ${e.message}. The command may be partially applied; check the state before retrying.\n`);
+      return 1;
     }
     throw e;
   }

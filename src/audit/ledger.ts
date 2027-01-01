@@ -4,6 +4,7 @@ import { dataPath } from "../config/paths.js";
 import type { EventClass } from "./event.js";
 import { hashEntry, verifyEntryHash, type AuditEvent } from "./event.js";
 import { PseudonymService, createMemoryPseudonyms } from "./pseudonym.js";
+import { assertStateOwned } from "../state-guard.js";
 
 // Append-only audit ledger with SHA-256 hash-chain.
 // KANON P25 + E-03: hash-chain mandatory; external head-hash anchoring mandatory
@@ -34,15 +35,45 @@ interface LedgerFileV1 {
   entries: AuditEvent[];
 }
 
-function isLedgerFileV1(v: unknown): v is LedgerFileV1 {
-  if (typeof v !== "object" || v === null) return false;
-  const o = v as Record<string, unknown>;
-  return (
-    o.schema_version === LEDGER_SCHEMA_VERSION &&
-    typeof o.base_seq === "number" &&
-    typeof o.carry_prev_hash === "string" &&
-    Array.isArray(o.entries)
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" ? code : "unknown";
+}
+
+function corruptLedger(path: string, reason: string): Error {
+  return new Error(
+    `[audit] FATAL: ledger at ${path} could not be loaded (${reason}) — refusing to start (fail-closed). Cause: ${reason}`
   );
+}
+
+// First structural problem of a stored event, or null. Shared with the retention archive, which
+// holds the same events. Names the field only: the value may identify a buyer.
+export function auditEventProblem(raw: unknown): string | null {
+  if (!isRecord(raw)) return " must be an object";
+  if (typeof raw.seq !== "number" || !Number.isInteger(raw.seq) || raw.seq < 0) return ".seq must be an integer >= 0";
+  for (const field of ["event_class", "timestamp", "hash"]) {
+    const value = raw[field];
+    if (typeof value !== "string" || value.length === 0) return `.${field} must be a non-empty string`;
+  }
+  if (typeof raw.prev_hash !== "string") return ".prev_hash must be a string";
+  if (!isRecord(raw.payload)) return ".payload must be an object";
+  for (const field of ["buyer_id", "request_id"]) {
+    if (raw[field] !== undefined && typeof raw[field] !== "string") return `.${field} must be a string`;
+  }
+  return null;
+}
+
+function validateLedgerEntries(raw: unknown, path: string): AuditEvent[] {
+  if (!Array.isArray(raw)) throw corruptLedger(path, "entries must be an array");
+  raw.forEach((entry, index) => {
+    const problem = auditEventProblem(entry);
+    if (problem !== null) throw corruptLedger(path, `entries[${index}]${problem}`);
+  });
+  return raw as AuditEvent[];
 }
 
 export class AuditLedger {
@@ -186,7 +217,7 @@ export class AuditLedger {
       raw = readFileSync(this.persistPath, "utf-8");
     } catch (err) {
       // ENOENT on first run → initialize empty chain (normal path, not an error).
-      if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") {
+      if (errorCode(err) === "ENOENT") {
         this.entries = [];
         return;
       }
@@ -194,50 +225,51 @@ export class AuditLedger {
       // resetting to an empty chain would present fabricated history as valid and discard
       // audit records — worse than refusing to start (hardening E, v0.6).
       throw new Error(
-        `[audit] FATAL: ledger at ${this.persistPath} could not be loaded — ` +
-        `refusing to start with an empty chain. Investigate or remove the file to start fresh. ` +
-        `Cause: ${err instanceof Error ? err.message : String(err)}`
+        `[audit] FATAL: ledger at ${this.persistPath} could not be loaded — refusing to start (fail-closed). Cause: ${errorCode(err)}`
       );
     }
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
-    } catch (err) {
-      throw new Error(
-        `[audit] FATAL: ledger at ${this.persistPath} could not be loaded (invalid JSON) — ` +
-        `refusing to start with an empty chain. Investigate or remove the file to start fresh. ` +
-        `Cause: ${err instanceof Error ? err.message : String(err)}`
-      );
+    } catch {
+      throw corruptLedger(this.persistPath, "invalid JSON");
     }
 
     // Legacy v0 (bare entries array, pre rotation-state persistence). base_seq/carry_prev_hash
     // were never persisted then, so an un-rotated legacy ledger restores exactly; one that had
     // rotated is already lossy and replayVerify will flag it (fail-closed) — the correct outcome.
     if (Array.isArray(parsed)) {
-      this.entries = parsed as AuditEvent[];
+      this.entries = validateLedgerEntries(parsed, this.persistPath);
       this.baseSeq = 0;
       this.carryPrevHash = "";
       return;
     }
 
     // v1: rotation state is durable, so replayVerify holds across a rotate→restart boundary.
-    if (isLedgerFileV1(parsed)) {
-      this.entries = parsed.entries;
-      this.baseSeq = parsed.base_seq;
-      this.carryPrevHash = parsed.carry_prev_hash;
+    if (isRecord(parsed) && parsed.schema_version === LEDGER_SCHEMA_VERSION) {
+      const baseSeq = parsed.base_seq;
+      if (typeof baseSeq !== "number" || !Number.isInteger(baseSeq) || baseSeq < 0) {
+        throw corruptLedger(this.persistPath, "base_seq must be an integer >= 0");
+      }
+      const carryPrevHash = parsed.carry_prev_hash;
+      if (typeof carryPrevHash !== "string") {
+        throw corruptLedger(this.persistPath, "carry_prev_hash must be a string");
+      }
+      const entries = validateLedgerEntries(parsed.entries, this.persistPath);
+      this.entries = entries;
+      this.baseSeq = baseSeq;
+      this.carryPrevHash = carryPrevHash;
       return;
     }
 
     // Unrecognized/newer schema or a malformed object → fail-closed.
-    throw new Error(
-      `[audit] FATAL: ledger at ${this.persistPath} could not be loaded (unrecognized on-disk format) — ` +
-      `refusing to start. Investigate or remove the file to start fresh.`
-    );
+    throw corruptLedger(this.persistPath, "unrecognized on-disk format");
   }
 
   private save(): void {
     if (!this.persistPath) return;
+    assertStateOwned();
     // Atomic write: write to .tmp then rename over the target.
     // On POSIX, rename(2) is atomic at the FS level — a crash mid-write leaves
     // either the old file or the new file intact, never a partial file.

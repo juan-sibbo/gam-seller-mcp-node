@@ -6,7 +6,7 @@ import { z } from "zod";
 import { isEntrypoint } from "./entrypoint.js";
 import { PolicyEngine } from "./policy/engine.js";
 import { EntitlementStore, loadEntitlementsFromFile } from "./policy/entitlements.js";
-import { DEV_DSR_STATE_PATH } from "./policy/dsr-state.js";
+import { DEV_DSR_STATE_PATH, loadDsrState } from "./policy/dsr-state.js";
 import { AllowedSurface } from "./policy/types.js";
 import {
   conformsToDisclosure,
@@ -38,11 +38,10 @@ import { PERIOD_RE, canonicalPeriod } from "./forecast/period.js";
 import { loadDisclosurePolicyFromFile } from "./forecast/disclosure-policy.js";
 import { loadDeploymentConfigFromFile } from "./config/deployment.js";
 import { isDemoMode, demoFallbackFiles, assertOperatorConfigWhenRequired, requiresIdempotencyKey } from "./config/resolve.js";
-import { AuditLedger, DEV_LEDGER_PATH } from "./audit/ledger.js";
+import { AuditLedger } from "./audit/ledger.js";
 import { ReplayGuard } from "./audit/replay.js";
-import { PseudonymService, DEV_PSEUDONYM_KEYS_PATH } from "./audit/pseudonym.js";
-import { HeadHashAnchor, verifyAfterRestore, ANCHOR_INTERVAL_MS } from "./audit/anchor.js";
-import { resolveAnchorSink } from "./audit/anchor-sink.js";
+import { HeadHashAnchor, ANCHOR_INTERVAL_MS } from "./audit/anchor.js";
+import { assertRestorable, ensureGenesisAnchor, openVerifiedAudit } from "./audit/open.js";
 import { RetentionService, DEV_ARCHIVE_PATH, runRetentionCycle, RETENTION_INTERVAL_MS } from "./audit/retention.js";
 import { EventClass } from "./audit/event.js";
 import { startHttpServer, httpOptionsFromEnv } from "./http.js";
@@ -51,6 +50,7 @@ import { packageVersion } from "./config/paths.js";
 import { MetricsRegistry, MetricTool, ToolOutcome, AuthFailReason, HandoffOutcome } from "./metrics/registry.js";
 import { randomUUID } from "crypto";
 import { OwnerLease } from "./owner-lease.js";
+import { setStateGuard } from "./state-guard.js";
 
 // Buyer contract shape. Bumped 0.1.0 → 0.2.0 in v0.4 Bloque A: buyer surfaces no longer
 // accept a buyer_id argument (identity is derived from the token's sub) — a breaking
@@ -641,11 +641,13 @@ function buildServer(deps: ServerDeps): McpServer {
       }
 
       // INTENT_REVOKED — ratified class (event.ts:13). Payload minimized; buyer pseudonymized.
-      ledger.append(
-        EventClass.INTENT_REVOKED,
-        { intent_id: revoked.intent_id },
-        { buyer_id, request_id }
-      );
+      if (!terminalIntentIds(ledger).has(revoked.intent_id)) {
+        ledger.append(
+          EventClass.INTENT_REVOKED,
+          { intent_id: revoked.intent_id },
+          { buyer_id, request_id }
+        );
+      }
       recordOutcome(MetricTool.REVOKE_INTENT, ToolOutcome.SUCCESS);
       return {
         content: [{ type: "text", text: JSON.stringify({ intent_id: revoked.intent_id, status: revoked.status, request_id }) }],
@@ -656,11 +658,33 @@ function buildServer(deps: ServerDeps): McpServer {
   return server;
 }
 
+// Ids of the intents that already have a terminal event in the hot ledger. An event the ledger
+// could not save stays in memory while its intent stays stored, so a later pass must not add a
+// second one.
+function terminalIntentIds(ledger: AuditLedger): Set<string> {
+  const ids = new Set<string>();
+  for (const entry of ledger.allEntries()) {
+    if (
+      entry.event_class !== EventClass.INTENT_REVOKED &&
+      entry.event_class !== EventClass.INTENT_EXPIRED
+    ) {
+      continue;
+    }
+    const id = entry.payload["intent_id"];
+    if (typeof id === "string") ids.add(id);
+  }
+  return ids;
+}
+
 // Age out expired intents and emit INTENT_EXPIRED for each (v0.6+ intent lifecycle). Wired on
 // a timer in main(); exported so the emission logic is unit-testable without a live server.
 // The store evicts each lapsed intent, so re-running is a no-op once everything has expired.
 function sweepExpiredIntents(intentStore: IntentStore, ledger: AuditLedger, now: Date = new Date()): void {
-  for (const intent of intentStore.sweepExpired(now)) {
+  const expired = intentStore.sweepExpired(now);
+  if (expired.length === 0) return;
+  const terminal = terminalIntentIds(ledger);
+  for (const intent of expired) {
+    if (terminal.has(intent.intent_id)) continue;
     ledger.append(
       EventClass.INTENT_EXPIRED,
       { intent_id: intent.intent_id, expires_at: intent.expires_at },
@@ -691,8 +715,14 @@ function revokeUnentitledIntents(
   }
   const granted = (intent: Intent) => catalog.discover(intent.buyer_id).some((f) => f.family_id === intent.family_id);
   const ungranted = intentStore.activeAt().filter((intent) => !granted(intent));
+  if (ungranted.length === 0) return [];
   const forced = ["1", "true", "yes"].includes((env[FORCE_INTENT_RECONCILE_ENV] ?? "").trim().toLowerCase());
   const held = forced ? [] : ungranted.filter((intent) => !catalog.hasBuyer(intent.buyer_id));
+  const heldDangling = forced
+    ? []
+    : ungranted.filter(
+        (intent) => !held.includes(intent) && catalog.hasDanglingGrant(intent.buyer_id, intent.family_id)
+      );
   if (held.length > 0) {
     process.stderr.write(
       `[intent] WARNING: holding ${held.length} active intent(s) of buyers missing from catalog.json, which ` +
@@ -700,8 +730,15 @@ function revokeUnentitledIntents(
         `${FORCE_INTENT_RECONCILE_ENV}=1 to revoke them: ${held.map((i) => i.intent_id).join(", ")}\n`
     );
   }
+  if (heldDangling.length > 0) {
+    process.stderr.write(
+      `[intent] WARNING: holding ${heldDangling.length} active intent(s) on families granted in buyer_access but ` +
+        `not defined in catalog.json, which usually means a catalog.json write error. Fix catalog.json and restart, ` +
+        `or set ${FORCE_INTENT_RECONCILE_ENV}=1 to revoke them: ${heldDangling.map((i) => i.intent_id).join(", ")}\n`
+    );
+  }
   const revoked = ungranted
-    .filter((intent) => !held.includes(intent))
+    .filter((intent) => !held.includes(intent) && !heldDangling.includes(intent))
     .map((intent): Intent => ({ ...intent, status: "revoked" }));
   if (revoked.length === 0) return revoked;
   process.stderr.write(
@@ -709,7 +746,9 @@ function revokeUnentitledIntents(
       `Retract them from the handoff destination (also in the ledger as intent_revoked, reason ` +
       `family_not_entitled): ${revoked.map((i) => i.intent_id).join(", ")}\n`
   );
+  const terminal = terminalIntentIds(ledger);
   for (const intent of revoked) {
+    if (terminal.has(intent.intent_id)) continue;
     ledger.append(
       EventClass.INTENT_REVOKED,
       { intent_id: intent.intent_id, reason: "family_not_entitled" },
@@ -731,26 +770,66 @@ function revokeUnentitledIntents(
 function anchorHead(ledger: AuditLedger, anchor: HeadHashAnchor): void {
   const headHash = ledger.headHash();
   if (headHash === "" || anchor.latest()?.head_hash === headHash) return;
+  if (!ledger.isPersistenceHealthy()) {
+    process.stderr.write("[audit] WARNING: ledger is not persisted; skipping anchor.\n");
+    return;
+  }
   const record = anchor.anchor(headHash, ledger.headSeq());
+  if (anchor.latest()?.head_hash !== headHash) {
+    process.stderr.write("[audit] WARNING: anchor was not persisted; next cycle will retry.\n");
+    return;
+  }
   ledger.append(EventClass.ANCHORING, { anchored_head_hash: record.head_hash, anchor_seq: record.seq });
+}
+
+function recordRestore(ledger: AuditLedger, anchor: HeadHashAnchor): void {
+  const latest = anchor.latest();
+  if (latest === undefined) return;
+  ledger.append(EventClass.RESTORE, { restored_head_seq: ledger.headSeq(), anchor_seq: latest.seq });
+}
+
+// Boot-time restore verification — decision-package Bloque 2 §2.3. Fail-closed: a head-hash
+// mismatch or replay failure means the on-disk ledger is suspect, so the node refuses to serve
+// rather than append to an untrustworthy chain. A verified chain with prior state (any anchor
+// exists) records RESTORE before the boot anchor, so that anchor covers it. A first run (empty
+// ledger, no anchor) restored nothing and records nothing.
+function verifyRestoredLedger(ledger: AuditLedger, anchor: HeadHashAnchor): void {
+  const state = assertRestorable(ledger, anchor);
+  if (state === "restored") recordRestore(ledger, anchor);
+}
+
+function anchorBoot(ledger: AuditLedger, anchor: HeadHashAnchor): void {
+  const headHash = ledger.headHash();
+  anchorHead(ledger, anchor);
+  if (!ledger.isPersistenceHealthy() || anchor.latest()?.head_hash !== headHash) {
+    throw new Error("[audit] FATAL: the boot anchor could not be saved — refusing to serve.");
+  }
+}
+
+// One snapshot fill, recorded as FORECAST_CACHE_FILL with pair counts only: no volumes, and no
+// error text (it can carry SOAP faults). Every cycle is recorded, a failed one included, so the
+// ledger shows when buyers were answered from an aging snapshot.
+async function refreshGamSnapshot(source: GamForecastSource, ledger: AuditLedger, cycle: "initial" | "refresh"): Promise<void> {
+  const r = await source.refresh();
+  ledger.append(EventClass.FORECAST_CACHE_FILL, { cycle, ok: r.ok, failed: r.failed, skipped: r.skipped });
+  process.stderr.write(
+    `[forecast] GAM ${cycle === "initial" ? "initial snapshot" : cycle}: ${r.ok} ok, ${r.failed} failed, ${r.skipped} skipped ` +
+      `(snapshot ${source.snapshotSize()} family/period pairs)\n`
+  );
+  for (const e of r.errors) process.stderr.write(`[forecast]   ${e}\n`);
 }
 
 // Live GAM forecast: first snapshot at boot (awaited, so buyers see live data from the first call
 // when GAM is reachable), then one refresh per forecast TTL. Refresh failures are logged and never
 // crash the node — stale entries are withheld by the source itself (GAM_MAX_STALENESS_MS).
-async function startGamRefresh(source: GamForecastSource): Promise<void> {
-  const runCycle = async (label: string): Promise<void> => {
-    const r = await source.refresh();
-    process.stderr.write(
-      `[forecast] GAM ${label}: ${r.ok} ok, ${r.failed} failed, ${r.skipped} skipped ` +
-        `(snapshot ${source.snapshotSize()} family/period pairs)\n`
-    );
-    for (const e of r.errors) process.stderr.write(`[forecast]   ${e}\n`);
-  };
+async function startGamRefresh(source: GamForecastSource, ledger: AuditLedger, anchor: HeadHashAnchor): Promise<void> {
   process.stderr.write(`[forecast] Live GAM forecast source active (config/gam.json) — synthetic: false.\n`);
-  await runCycle("initial snapshot");
+  await refreshGamSnapshot(source, ledger, "initial");
+  // On a first boot the boot anchor had an empty ledger to pin, so this fill would be the only,
+  // unanchored entry and any restart before the hourly anchor would fail no_anchor_but_non_empty_ledger.
+  anchorHead(ledger, anchor);
   setInterval(() => {
-    runCycle("refresh").catch((err: unknown) =>
+    refreshGamSnapshot(source, ledger, "refresh").catch((err: unknown) =>
       process.stderr.write(`[forecast] GAM refresh crashed: ${err instanceof Error ? err.message : String(err)}\n`)
     );
   }, GAM_REFRESH_INTERVAL_MS).unref();
@@ -763,11 +842,44 @@ async function startGamRefresh(source: GamForecastSource): Promise<void> {
 // release it too.
 const ownerLease = new OwnerLease();
 
+// Filled only after audit verification AND the boot anchor are on disk; null during startup.
+let shutdownAudit: { ledger: AuditLedger; anchor: HeadHashAnchor } | null = null;
+
 function releaseOwnerLease(): void {
   try {
     ownerLease.release();
   } catch (err) {
     process.stderr.write(`[lease] release failed: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
+function loseOwnership(): never {
+  process.stderr.write("[lease] FATAL: lost ownership of the state directory — refusing to keep writing. Exiting.\n");
+  process.exit(1);
+}
+
+// Close-time local anchor: it records the current head in the local mirror only, so it does not
+// confirm external submission (TSA/S3 is retried/reconciled on the next boot) and makes no promise
+// of durability against a power cut.
+function anchorHeadOnShutdown(): void {
+  const audit = shutdownAudit;
+  if (!audit) return;
+  const { ledger, anchor } = audit;
+  try {
+    const headHash = ledger.headHash();
+    if (headHash === "" || anchor.latest()?.head_hash === headHash) return;
+    if (!ledger.isPersistenceHealthy()) {
+      process.stderr.write("[audit] WARNING: ledger is not persisted; skipping the shutdown anchor.\n");
+      return;
+    }
+    anchor.anchor(headHash, ledger.headSeq());
+    if (anchor.latest()?.head_hash !== headHash) {
+      process.stderr.write("[audit] WARNING: the shutdown anchor could not be saved; the next boot will retry.\n");
+    }
+  } catch (err) {
+    process.stderr.write(
+      `[audit] WARNING: the shutdown anchor failed: ${err instanceof Error ? err.message : String(err)}\n`
+    );
   }
 }
 
@@ -777,7 +889,9 @@ function releaseOwnerLease(): void {
 function installShutdownHandlers(): void {
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.once(signal, () => {
+      if (!ownerLease.holds()) loseOwnership();
       process.stderr.write(`[lease] ${signal} received — releasing state ownership and exiting.\n`);
+      anchorHeadOnShutdown();
       releaseOwnerLease();
       process.exit(0);
     });
@@ -786,34 +900,20 @@ function installShutdownHandlers(): void {
 
 async function main() {
   ownerLease.acquire("server");
-  installShutdownHandlers();
-  ownerLease.startHeartbeat(() => {
-    // Someone replaced our lease: another owner may now be writing the same files. Stop serving
-    // rather than keep writing state we no longer own (fail-closed).
-    process.stderr.write("[lease] FATAL: lost ownership of the state directory — refusing to keep writing. Exiting.\n");
-    process.exit(1);
+  setStateGuard(() => {
+    if (!ownerLease.holds()) loseOwnership();
   });
+  installShutdownHandlers();
+  ownerLease.startHeartbeat(() => loseOwnership());
 
   // Fail-closed: an invalid legal config (missing dsr_contact, bad retention) must
   // prevent startup — loadDeploymentConfigFromFile throws before anything serves.
   const deployment = loadDeploymentConfigFromFile();
 
-  // Persistent identity (Fase A): same RS256 key across restarts — outstanding tokens
-  // and cached well-known signatures survive a reboot (e12 §6 TTL semantics).
-  const keyPair = await loadOrCreateKeyPair();
-  process.stderr.write("[identity] RS256 key pair loaded (persistent, keys/ gitignored)\n");
-
-  const denylist = new Denylist(DEV_DENYLIST_PATH);
-  const issuer = new TokenIssuer(keyPair.privateKey);
-  // Buyer→node identity axis (Bloque A): the validator guarding buyer surfaces accepts
-  // ONLY buyer bearer tokens (aud=seller-mcp-node), never Domain-2 node↔adapter tokens.
-  const validator = new TokenValidator(keyPair.publicKey, denylist, BUYER_ISS, BUYER_AUD);
-  const wellKnown = new WellKnownService(keyPair.privateKey, keyPair.publicKey, deployment);
+  // Read and validate every operator config before writing anything to data or keys.
   // Fail-closed: an invalid entitlements config (unknown surface, empty buyer_id) must
-  // prevent startup — loadEntitlementsFromFile throws before anything serves. The persistent
-  // DSR overlay is applied on top, so restrictions/erasures exercised via the DSR CLI are
-  // enforced from boot (and a corrupt overlay also fails closed).
-  const store = new EntitlementStore(loadEntitlementsFromFile(), DEV_DSR_STATE_PATH);
+  // prevent startup — loadEntitlementsFromFile throws before anything serves.
+  const entitlementsConfig = loadEntitlementsFromFile();
   const baseCatalog = loadCatalogFromFile();
   // Fail-closed: loadPricingFromFile throws on missing/unparseable valid_until (D7).
   const pricingStore = loadPricingFromFile();
@@ -821,36 +921,12 @@ async function main() {
   // (MCP_REQUIRE_OPERATOR_CONFIG), a fall back to the demo example is a fatal boot error — a real
   // node must never serve example config unknowingly. No-op when the flag is unset (dev/demo).
   assertOperatorConfigWhenRequired();
-  // Demo mode: no operator config was found, so the node booted on the bundled
-  // pilot-publisher example. Surface this loudly — a real deployment must never run
-  // on demo data unknowingly. Point MCP_CONFIG_DIR at real config/ files to exit it.
-  if (isDemoMode()) {
-    process.stderr.write(
-      `[demo] No operator config found — running on the bundled pilot-publisher example ` +
-        `(${demoFallbackFiles().join(", ")}). This is a DEMO, not a real deployment: the ` +
-        `catalog, prices and forecasts are illustrative. Provide real config by setting ` +
-        `MCP_CONFIG_DIR to a directory with your own deployment.json/catalog.json/` +
-        `entitlements.json/pricing.json.\n`
-    );
-    // Immediate "try me": mint a real, signed buyer token for the demo buyer (who has
-    // catalog access in the example entitlements) and print it. The buyer surfaces still
-    // require a valid token — there is no anonymous path, even in demo — but the node hands
-    // you one so `discover_products` / `get_forecast` work on the first call. Demo only.
-    const demoIssuer = new TokenIssuer(keyPair.privateKey, DEMO_TOKEN_TTL_SECONDS);
-    const { token: demoToken } = await demoIssuer.issue(DEMO_BUYER_ID, BUYER_AUD);
-    process.stderr.write(
-      `[demo] Ready-to-use demo buyer token (sub=${DEMO_BUYER_ID}, valid 24h). Pass it as the ` +
-        `\`token\` argument to discover_products / get_forecast:\n${demoToken}\n`
-    );
-  }
-  const rateLimiter = new RateLimiter();
   // Forecast source, highest precedence first:
   //   1. config/gam.json   — live GAM ForecastService snapshot (synthetic: false).
   //   2. config/forecast.json — seeded buckets from a one-time GAM report export (synthetic: true).
   //   3. deterministic synthetic source (synthetic: true).
   const gamSource = loadGamForecastSourceFromFile();
   const forecastSource: ForecastSource = gamSource ?? loadForecastSourceFromFile();
-  if (gamSource) await startGamRefresh(gamSource);
   // With a live GAM source, families without formats/channel in catalog.json take them from their
   // forecast targeting, so discover_products describes what the buyer is forecasting.
   const catalog = gamSource ? baseCatalog.withMediaKitDefaults(gamSource.mediaKitHints()) : baseCatalog;
@@ -863,24 +939,6 @@ async function main() {
         `synthetic (pre-loaded, not a live GAM read).\n`
     );
   }
-  const forecastRateLimiter = new RateLimiter();
-  const availabilityRateLimiter = new RateLimiter();
-  const replayGuard = new ReplayGuard();
-  // Shared commitment store (v0.5 Bloque B) — one instance for the whole process so
-  // intents survive across HTTP connections (buildServer runs per-connection). File-backed
-  // (issue #50) so a committed intent stays revocable and TTL-auditable across a restart;
-  // a corrupt overlay fails closed on load.
-  const intentStore = new IntentStore(DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH);
-  // Shared create_intent rate limiter (N=1/T=30s) — one instance so the throttle holds
-  // across connections, same reason as the discover/forecast limiters above.
-  const intentRateLimiter = new RateLimiter();
-  // Shared revoke_intent rate limiter (C-13) — one instance for the same cross-connection
-  // reason; shorter window than create so withdrawing several of your own intents isn't trapped.
-  const revokeIntentRateLimiter = new RateLimiter(REVOKE_INTENT_RATE_LIMIT_WINDOW_MS);
-  // Shared metrics registry — the same instance backs both the tool handlers and the
-  // /metrics HTTP route, so counters recorded in-handler are visible at scrape time.
-  const metricsRegistry = new MetricsRegistry();
-
   // Handoff delivery sink (MCP_INTENT_HANDOFF) — closes the loop so a committed intent reaches
   // the publisher's classic sales rails. Default is NullHandoffSink (no delivery). A notification,
   // NOT a GAM order or inventory hold. Fail-closed on a misconfigured destination (resolve throws).
@@ -891,28 +949,81 @@ async function main() {
         `to the publisher's sales rails. A notification, not a GAM order/hold.\n`
     );
   }
-
-  // Audit chain: pseudonymized ledger + external head-hash anchoring (S3, wired S7).
-  const pseudonyms = new PseudonymService(DEV_PSEUDONYM_KEYS_PATH);
-  const ledger = new AuditLedger(DEV_LEDGER_PATH, pseudonyms);
-  // Anchor destination is operator-selectable (MCP_ANCHOR_SINK) — default is the append-only
-  // local file; a deployment can point it at a real WORM store without a code change (C-08).
-  const anchor = new HeadHashAnchor(await resolveAnchorSink());
-
-  // B3 (Carril B 2026-08-07): verify chain integrity before serving any requests.
-  // Fail-closed: a head-hash mismatch or replay failure means the on-disk ledger is
-  // suspect — refuse to start rather than serve with an untrustworthy audit trail.
-  // First-run case (empty ledger, no anchor) is valid; verifyAfterRestore handles it.
-  const verifyResult = verifyAfterRestore(ledger.headHash(), () => ledger.replayVerify(), anchor, (seq) => ledger.hashAt(seq));
-  if (!verifyResult.valid) {
-    throw new Error(
-      `[audit] FATAL: ledger integrity check failed on startup (${verifyResult.error}) — ` +
-      `refusing to serve requests with a suspect chain. Investigate the ledger and anchor before restarting.`
+  // Demo mode: no operator config was found, so the node booted on the bundled
+  // pilot-publisher example. Surface this loudly — a real deployment must never run
+  // on demo data unknowingly. Point MCP_CONFIG_DIR at real config/ files to exit it.
+  const demoMode = isDemoMode();
+  if (demoMode) {
+    process.stderr.write(
+      `[demo] No operator config found — running on the bundled pilot-publisher example ` +
+        `(${demoFallbackFiles().join(", ")}). This is a DEMO, not a real deployment: the ` +
+        `catalog, prices and forecasts are illustrative. Provide real config by setting ` +
+        `MCP_CONFIG_DIR to a directory with your own deployment.json/catalog.json/` +
+        `entitlements.json/pricing.json.\n`
     );
   }
+  const rateLimiter = new RateLimiter();
+  const forecastRateLimiter = new RateLimiter();
+  const availabilityRateLimiter = new RateLimiter();
+  const replayGuard = new ReplayGuard();
+  // Shared create_intent rate limiter (N=1/T=30s) — one instance so the throttle holds
+  // across connections, same reason as the discover/forecast limiters above.
+  const intentRateLimiter = new RateLimiter();
+  // Shared revoke_intent rate limiter (C-13) — one instance for the same cross-connection
+  // reason; shorter window than create so withdrawing several of your own intents isn't trapped.
+  const revokeIntentRateLimiter = new RateLimiter(REVOKE_INTENT_RATE_LIMIT_WINDOW_MS);
+  // Shared metrics registry — the same instance backs both the tool handlers and the
+  // /metrics HTTP route, so counters recorded in-handler are visible at scrape time.
+  const metricsRegistry = new MetricsRegistry();
+
+  // Audit chain: pseudonymized ledger + external head-hash anchoring (S3, wired S7).
+  const { ledger, anchor, pseudonyms, state: auditState } = await openVerifiedAudit();
   process.stderr.write("[audit] Ledger integrity verified on startup.\n");
 
-  anchorHead(ledger, anchor); // anchor whatever survived the previous run
+  // Strict reads of every durable overlay before any store may write or create a file.
+  const denylist = new Denylist(DEV_DENYLIST_PATH);
+  // Shared commitment store (v0.5 Bloque B) — one instance for the whole process so
+  // intents survive across HTTP connections (buildServer runs per-connection). File-backed
+  // (issue #50) so a committed intent stays revocable and TTL-auditable across a restart;
+  // a corrupt overlay fails closed on load.
+  const intentStore = new IntentStore(DEFAULT_INTENT_TTL_MS, DEV_INTENT_PATH);
+  const retention = new RetentionService(deployment.retention, anchor, DEV_ARCHIVE_PATH);
+  // Read-only check: a corrupt DSR overlay must refuse the boot before a key pair is written.
+  // EntitlementStore loads it again below, where a legacy overlay may be migrated.
+  loadDsrState(DEV_DSR_STATE_PATH);
+
+  // Persistent identity (Fase A): same RS256 key across restarts — outstanding tokens
+  // and cached well-known signatures survive a reboot (e12 §6 TTL semantics).
+  const keyPair = await loadOrCreateKeyPair();
+  process.stderr.write("[identity] RS256 key pair loaded (persistent, keys/ gitignored)\n");
+  const issuer = new TokenIssuer(keyPair.privateKey);
+  // Buyer→node identity axis (Bloque A): the validator guarding buyer surfaces accepts
+  // ONLY buyer bearer tokens (aud=seller-mcp-node), never Domain-2 node↔adapter tokens.
+  const validator = new TokenValidator(keyPair.publicKey, denylist, BUYER_ISS, BUYER_AUD);
+  const wellKnown = new WellKnownService(keyPair.privateKey, keyPair.publicKey, deployment);
+  // Fail-closed: the persistent DSR overlay is applied on top of entitlements, so
+  // restrictions/erasures exercised via the DSR CLI are enforced from boot (and a corrupt
+  // overlay also fails closed). The constructor may migrate a legacy dsr-state.json.
+  const store = new EntitlementStore(entitlementsConfig, DEV_DSR_STATE_PATH);
+
+  ensureGenesisAnchor(ledger, anchor);
+  if (auditState === "restored") recordRestore(ledger, anchor);
+  anchorBoot(ledger, anchor);
+  shutdownAudit = { ledger, anchor };
+
+  if (demoMode) {
+    // Immediate "try me": mint a real, signed buyer token for the demo buyer (who has
+    // catalog access in the example entitlements) and print it. The buyer surfaces still
+    // require a valid token — there is no anonymous path, even in demo — but the node hands
+    // you one so `discover_products` / `get_forecast` work on the first call. Demo only.
+    const demoIssuer = new TokenIssuer(keyPair.privateKey, DEMO_TOKEN_TTL_SECONDS);
+    const { token: demoToken } = await demoIssuer.issue(DEMO_BUYER_ID, BUYER_AUD);
+    process.stderr.write(
+      `[demo] Ready-to-use demo buyer token (sub=${DEMO_BUYER_ID}, valid 24h). Pass it as the ` +
+        `\`token\` argument to discover_products / get_forecast:\n${demoToken}\n`
+    );
+  }
+
   // Externalize pending anchors to the write-once store (TSA/S3) — no-op for the local file sink.
   // Fire-and-forget on the cycle: a network hiccup must never block serving; failures re-queue.
   void anchor.reconcile();
@@ -921,6 +1032,9 @@ async function main() {
     void anchor.reconcile();
   }, ANCHOR_INTERVAL_MS).unref();
 
+  // After restore verification: each refresh cycle appends to the ledger.
+  if (gamSource) await startGamRefresh(gamSource, ledger, anchor);
+
   // Enforce ledger retention automatically (A3 SIGNED: 90d hot → 12m archive → purge).
   // Without this scheduled cycle, rotate()/purge() never run and the "automatic" purge
   // would be dead code — the ledger would grow unbounded, breaking storage limitation
@@ -928,7 +1042,6 @@ async function main() {
   // The same cycle also crypto-shreds pseudonym keys inactive beyond the retention
   // horizon (hot_days + archive_months): the keystore is the only place the clear
   // buyer_id survives, so it obeys the same storage-limitation principle as the ledger.
-  const retention = new RetentionService(deployment.retention, anchor, DEV_ARCHIVE_PATH);
   runRetentionCycle(retention, ledger, Date.now(), pseudonyms);
   setInterval(() => runRetentionCycle(retention, ledger, Date.now(), pseudonyms), RETENTION_INTERVAL_MS).unref();
 
@@ -980,7 +1093,7 @@ async function main() {
   process.stderr.write("GAM Seller MCP Node started (stdio; dev context, read-only MVP, G5 signed 04/07/26)\n");
 }
 
-export { buildServer, anchorHead, sweepExpiredIntents, revokeUnentitledIntents };
+export { buildServer, anchorHead, anchorBoot, sweepExpiredIntents, revokeUnentitledIntents, verifyRestoredLedger, refreshGamSnapshot, startGamRefresh, terminalIntentIds };
 export type { ServerDeps };
 
 // Only boot when executed directly — importing buildServer (tests, tooling) must not

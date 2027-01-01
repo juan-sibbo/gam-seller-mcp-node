@@ -14,7 +14,8 @@ Two lower-traffic paths run beside it and never inside a buyer request:
 
 - **Background cycles** started at boot in `main()`: head-hash anchoring (plus, when the operator
   opts in, externalizing anchors to a TSA or S3), ledger retention and pseudonym-key shredding,
-  and the intent TTL sweep.
+  the intent TTL sweep, and, when `config/gam.json` is present, the live GAM forecast snapshot
+  refresh.
 - **Operator tooling**: token issuance/revocation scripts and the GDPR data-subject-rights CLI
   (shipped as the `gam-seller-dsr` bin).
 
@@ -169,11 +170,35 @@ signed, cacheable document — cheap to verify, cheap to serve repeatedly.
 
 Every audit entry is pseudonymized before it is hashed into the chain, so the chain never carries
 a raw buyer identifier (attribution fields sit outside the hash input by design — see
-[ADR-4](adr/ADR-4.md)). Chain integrity is verified on startup, and a corrupt ledger, or one
-edited without recomputing the chain, stops the node (fail-closed). The head hash is anchored on a periodic cycle to an append-only
+[ADR-4](adr/ADR-4.md)). Startup opens and verifies the audit volume read-only before writing any
+data or key file: the ledger, the anchor and the files the ledger proves must exist (denylist,
+intent store, pseudonym keys, archive). A suspect chain or anchor, or a missing dependent file,
+stops the boot with a reason code; the message and recovery steps are in
+[PUBLISHER-DEPLOYMENT.md](PUBLISHER-DEPLOYMENT.md#when-the-node-refuses-to-start). The node and the
+operator commands (`issue-token`, `revoke-token`, `dsr`) use the same destination selected by
+`MCP_ANCHOR_SINK`.
+
+A volume confirmed new is initialized with an `anchoring` event carrying `initialization: true`
+followed by the anchor; the first open writes no `restore` event. A start interrupted between the
+two completes on the next boot. A verified restart with an existing anchor records a `restore` event
+before the boot anchor. The node does not listen until the boot anchor is saved and read back
+locally. On `SIGTERM` or `SIGINT` it anchors the head locally if it still owns the state, releases
+the lease and exits 0; if it has lost the lease it exits 1 without writing an anchor. After
+`SIGKILL` there is no closing anchor: entries after the last anchor are checked by replaying the
+chain, and the lease takes up to 20 s to become free. Each completed GAM snapshot refresh records
+`forecast_cache_fill` with pair counts and the refresh phase. The taxonomy in
+`src/audit/event.ts` defines 16 classes. Eleven are emitted. The five reserved classes
+(`soft_lock_*` and `operator_gate_*`) appear in `RESERVED_EVENT_CLASSES` with their rationale.
+`tests/audit-taxonomy.test.ts` checks that every class is emitted or reserved.
+The head hash is anchored on a periodic cycle to an append-only
 sink: a local file by default, or — when the operator opts in via `MCP_ANCHOR_SINK` — an RFC 3161
 timestamp authority, an S3 Object Lock bucket, or a custom sink module. Only the head hash / anchor
-record leaves the process, and only from that background cycle.
+record leaves the process, and only at boot and from that background cycle. A record enters memory only after
+the sink confirms it; a custom sink must return saved records from `readAll()` and may implement
+`integrityIssue()` and `persistedHead()`. Saving the local mirror does not confirm submission to a
+TSA or S3; pending records are retried at boot and on every cycle. The lease is a clock-based file,
+not a distributed lock: run one node per volume, on a filesystem that guarantees exclusive file
+creation. A process suspended for more than 20 s loses the lease and exits.
 
 Retention rotates old entries into an archived, still-anchored segment and eventually purges their
 content while preserving the head hash, so old traffic can be proven to have existed without

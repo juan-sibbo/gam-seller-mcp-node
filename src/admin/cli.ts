@@ -19,9 +19,14 @@
 //   docker compose stop seller-mcp-node
 //   docker compose run --rm seller-mcp-node gam-seller-admin issue-token <buyer_id>
 //   docker compose start seller-mcp-node
+//
+// Fail-closed state and durability errors are reported as one `[admin] Fatal: <message>` line on
+// stderr with exit 1 (no stack trace), identically for the bin and the scripts/ wrappers. The
+// issued token is written to stdout only after ownership is re-checked, so any failure leaves
+// stdout empty.
 
 import { decodeJwt } from "jose";
-import { runAsStateOwner, EXIT_STATE_OWNED } from "../owner-lease.js";
+import { runAsStateOwner, EXIT_STATE_OWNED, type OwnerLease } from "../owner-lease.js";
 import { issueBuyerToken, revokeBuyerToken } from "../identity/token-cli.js";
 import { runDsrCli, dsrArgsValid } from "../dsr/cli.js";
 import { isEntrypoint } from "../entrypoint.js";
@@ -41,7 +46,7 @@ const USAGE =
   "       gam-seller-admin revoke-token --jti <jti> <expiresAtUnixMs>\n" +
   "       gam-seller-admin dsr <export|restrict|unrestrict|suppress> <buyer_id>\n";
 
-type Action = () => Promise<number> | number;
+type Action = (lease: OwnerLease) => Promise<number> | number;
 
 interface RevokeTarget {
   jti: string;
@@ -81,8 +86,9 @@ function resolveAction(argv: string[], out: (l: string) => void, err: (l: string
     case "issue-token": {
       const [buyerId] = args;
       if (!buyerId) return USAGE;
-      return async () => {
+      return async (lease) => {
         const issued = await issueBuyerToken(buyerId);
+        lease.assertOwned();
         out(issued.token + "\n");
         err(`[issue] buyer_id=${buyerId} jti=${issued.jti} aud=${issued.aud} exp=${new Date(issued.exp * 1000).toISOString()}\n`);
         return EXIT_OK;
@@ -91,8 +97,8 @@ function resolveAction(argv: string[], out: (l: string) => void, err: (l: string
     case "revoke-token": {
       const target = parseRevoke(args);
       if (typeof target === "string") return target;
-      return () => {
-        const revoked = revokeBuyerToken(target.jti, target.expiresAtMs, target.buyerId);
+      return async () => {
+        const revoked = await revokeBuyerToken(target.jti, target.expiresAtMs, target.buyerId);
         err(
           `[revoke] jti=${revoked.jti} revoked until ${new Date(revoked.expiresAtMs).toISOString()} ` +
             `(denylist size=${revoked.denylistSize})\n`
@@ -118,7 +124,12 @@ export async function runAdminCli(argv: string[], options: AdminCliOptions = {})
     return EXIT_USAGE;
   }
 
-  return runAsStateOwner(action, err);
+  try {
+    return await runAsStateOwner(action, err);
+  } catch (e) {
+    err(`[admin] Fatal: ${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
 }
 
 if (isEntrypoint(import.meta.url, process.argv[1])) {

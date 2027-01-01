@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, appendFileSync, renameSync, mkdirSync } fr
 import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
 import { DurabilityHealth } from "../durability.js";
+import { assertStateOwned } from "../state-guard.js";
 
 // External head-hash anchoring — decision-package Bloque 2 §2.1 + §2.2.
 // Ratified: cloud-immutable (Object Lock) destination; 60-min batch; head-hash-first verify.
@@ -26,6 +27,18 @@ export interface AnchorRecord {
   timestamp: string;     // ISO 8601
 }
 
+// A structurally valid anchor record. An invalid record on disk is evidence of corruption, not
+// something to silently ignore: seq must be a non-negative integer, head_hash a non-empty string
+// and timestamp a parseable date.
+function isValidAnchorRecord(value: unknown): value is AnchorRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record.seq !== "number" || !Number.isInteger(record.seq) || record.seq < 0) return false;
+  if (typeof record.head_hash !== "string" || record.head_hash.trim() === "") return false;
+  if (typeof record.timestamp !== "string" || record.timestamp.trim() === "") return false;
+  return !Number.isNaN(Date.parse(record.timestamp));
+}
+
 // The persistence destination for anchor records. Implementations MUST be append-only: append()
 // may never rewrite or delete a previously-appended record. The default (AppendOnlyFileAnchorSink)
 // writes a local JSONL file; a production deployment injects a sink that writes to a cloud WORM
@@ -41,21 +54,75 @@ export interface AnchorSink {
   // PUT to S3 Object Lock). Called on boot and on the periodic anchor cycle. Idempotent; a
   // failure re-queues the record for the next cycle. Sinks with no external store omit it.
   reconcile?(): Promise<void>;
+  // Optional integrity diagnostics: null when the stored anchor history is intact or absent, a
+  // reason code otherwise. Sinks that cannot diagnose omit it (treated as healthy).
+  integrityIssue?(): string | null;
+  // Optional: the last record actually stored, re-read without side effects. undefined when the
+  // store is empty or has an integrity issue. Used to confirm a write before trusting it in memory.
+  persistedHead?(): AnchorRecord | undefined;
 }
 
 // Default sink: an append-only local JSONL file. Each anchor() writes exactly one line via
-// appendFileSync — the file is only ever extended, never re-serialized. A legacy JSON-array file
-// (the previous format) is migrated to JSONL once on first read. A torn trailing line (an append
-// interrupted by a crash) is tolerated: readAll returns the longest valid prefix.
+// appendFileSync — the file is only ever extended, never re-serialized. Reading NEVER writes: a
+// legacy JSON-array file (the previous format) is read in place and migrated atomically (tmp +
+// rename) on the first append, preserving every old record plus the new one. A torn trailing line
+// (an append interrupted by a crash) is diagnosed: readAll returns the longest valid prefix, and
+// append refuses to add bytes to a damaged file.
 export class AppendOnlyFileAnchorSink implements AnchorSink {
   private readonly durability = new DurabilityHealth("anchor", "anchor");
 
   constructor(private readonly persistPath: string) {}
 
   append(record: AnchorRecord): void {
+    // Called OUTSIDE the try/catch: losing ownership of the state directory is fatal and must
+    // propagate to the caller, never be downgraded to a durability warning.
+    assertStateOwned();
     try {
+      if (!isValidAnchorRecord(record)) {
+        this.durability.markDegraded(new Error("refusing to append a structurally invalid anchor record"));
+        return;
+      }
+      const issue = this.integrityIssue();
+      if (issue !== null) {
+        // Damaged file: write nothing at all. The anchor is not confirmed and stays unqueued.
+        this.durability.markDegraded(new Error(`anchor history integrity issue: ${issue}`));
+        return;
+      }
+
+      let raw: string | null = null;
+      try {
+        raw = readFileSync(this.persistPath, "utf-8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.durability.markDegraded(err);
+          return;
+        }
+      }
+
       mkdirSync(dirname(this.persistPath), { recursive: true });
-      appendFileSync(this.persistPath, JSON.stringify(record) + "\n", "utf-8");
+
+      if (raw === null) {
+        appendFileSync(this.persistPath, JSON.stringify(record) + "\n", "utf-8");
+        this.durability.markHealthy();
+        return;
+      }
+
+      // Legacy v0 format: a JSON array. Migrate atomically on the first append — old records plus
+      // the new one rendered as JSONL via tmp + rename (content preserved, format upgraded).
+      if (raw.trimStart().startsWith("[")) {
+        const existing = this.readAll();
+        const lines = [...existing, record].map((r) => JSON.stringify(r) + "\n").join("");
+        const tmpPath = `${this.persistPath}.tmp`;
+        writeFileSync(tmpPath, lines, "utf-8");
+        renameSync(tmpPath, this.persistPath);
+        this.durability.markHealthy();
+        return;
+      }
+
+      // JSONL: separate from a complete last record that lacks a final newline, so two objects
+      // never share one line.
+      const separator = raw.length > 0 && !raw.endsWith("\n") ? "\n" : "";
+      appendFileSync(this.persistPath, separator + JSON.stringify(record) + "\n", "utf-8");
       this.durability.markHealthy();
     } catch (err) {
       // Do NOT swallow: a lost anchor write means the external tamper-evidence for the ledger
@@ -65,37 +132,32 @@ export class AppendOnlyFileAnchorSink implements AnchorSink {
   }
 
   readAll(): AnchorRecord[] {
-    let raw: string;
-    try {
-      raw = readFileSync(this.persistPath, "utf-8");
-    } catch {
-      return []; // ENOENT (first run) or unreadable → empty; verifyAfterRestore fails closed if
-                 // the ledger is non-empty, so a missing/unreadable anchor cannot pass silently.
-    }
-    const trimmed = raw.trim();
-    if (trimmed === "") return [];
+    const raw = this.readRawForReadAll();
+    if (raw === null) return [];
+    if (raw.trim() === "") return [];
 
-    // Legacy v0 format: a single JSON array. Migrate to append-only JSONL once (the records are
-    // preserved identically — a container-format upgrade, not a history rewrite).
-    if (trimmed[0] === "[") {
-      let records: AnchorRecord[];
+    // Legacy v0 format: a single JSON array. Read-only here; migration happens on first append.
+    if (raw.trimStart().startsWith("[")) {
+      let parsed: unknown;
       try {
-        records = JSON.parse(trimmed) as AnchorRecord[];
+        parsed = JSON.parse(raw);
       } catch {
         return [];
       }
-      this.migrateToJsonl(records);
-      return records;
+      if (!Array.isArray(parsed) || !parsed.every(isValidAnchorRecord)) return [];
+      return parsed as AnchorRecord[];
     }
 
     // v1 format: JSONL, one record per line. Parse the longest valid prefix — a failed line is a
     // torn append (only ever the last line, since we only append), so we stop and keep the rest.
     const records: AnchorRecord[] = [];
-    for (const line of trimmed.split("\n")) {
+    for (const line of raw.split("\n")) {
       const t = line.trim();
       if (t === "") continue;
       try {
-        records.push(JSON.parse(t) as AnchorRecord);
+        const parsed = JSON.parse(t) as unknown;
+        if (!isValidAnchorRecord(parsed)) break;
+        records.push(parsed);
       } catch {
         break;
       }
@@ -103,24 +165,79 @@ export class AppendOnlyFileAnchorSink implements AnchorSink {
     return records;
   }
 
+  // Diagnose the stored anchor history by re-reading the file. null = intact or absent.
+  integrityIssue(): string | null {
+    let raw: string;
+    try {
+      raw = readFileSync(this.persistPath, "utf-8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      return "anchor_corrupt";
+    }
+    if (raw.trim() === "") return null;
+
+    // Legacy array: valid only if it parses to an array of structurally valid records.
+    if (raw.trimStart().startsWith("[")) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        return Array.isArray(parsed) && parsed.every(isValidAnchorRecord) ? null : "anchor_corrupt";
+      } catch {
+        return "anchor_corrupt";
+      }
+    }
+
+    const lines = raw.split("\n");
+    let lastNonEmpty = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].trim() !== "") lastNonEmpty = i;
+    }
+    let badIndex = -1;
+    let badCount = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (t === "") continue;
+      let ok = false;
+      try {
+        ok = isValidAnchorRecord(JSON.parse(t) as unknown);
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        badCount++;
+        badIndex = i;
+        if (badCount > 1) return "anchor_corrupt";
+      }
+    }
+    if (badCount === 0) return null;
+    // Only the final non-empty line is bad → likely an interrupted append. Anything earlier (or
+    // more than one bad line) means the stored history itself is corrupt.
+    return badIndex === lastNonEmpty ? "anchor_torn_tail" : "anchor_corrupt";
+  }
+
+  // Last record re-read from disk, with no side effects. undefined when absent or damaged.
+  persistedHead(): AnchorRecord | undefined {
+    if (this.integrityIssue() !== null) return undefined;
+    try {
+      const records = this.readAll();
+      return records.length > 0 ? records[records.length - 1] : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   isHealthy(): boolean {
     return this.durability.isHealthy();
   }
 
-  // One-time upgrade of a legacy JSON-array file to JSONL. Best-effort: on failure the records are
-  // still in memory this run and the durability flag surfaces the degradation.
-  private migrateToJsonl(records: AnchorRecord[]): void {
+  private readRawForReadAll(): string | null {
     try {
-      mkdirSync(dirname(this.persistPath), { recursive: true });
-      // Rewrite is safe here precisely because the on-disk CONTENT is unchanged (same records,
-      // same order) — this is a format migration, not a mutation of anchor history. Write the
-      // JSONL rendering to a temp file and rename it over the legacy array atomically.
-      const tmpPath = `${this.persistPath}.tmp`;
-      writeFileSync(tmpPath, records.map((r) => JSON.stringify(r) + "\n").join(""), "utf-8");
-      renameSync(tmpPath, this.persistPath);
-      this.durability.markHealthy();
+      return readFileSync(this.persistPath, "utf-8");
     } catch (err) {
-      this.durability.markDegraded(err);
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+      throw new Error(
+        `[anchor] Cannot read anchor records (${code}) — refusing to start (fail-closed)`
+      );
     }
   }
 }
@@ -140,20 +257,42 @@ export class HeadHashAnchor {
       this.sink = dest;
     }
     if (this.sink) {
-      this.records = this.sink.readAll();
+      this.records = [...this.sink.readAll()];
     }
   }
 
-  // Anchor the current head hash. Append-only — the sink never deletes or overwrites.
+  // Anchor the current head hash. Append-only — the sink never deletes or overwrites. The record
+  // enters memory ONLY when storage confirmed it (the last persisted record matches its seq and
+  // head_hash): latest() must never be the sole proof of an unpersisted anchor, so a failed write
+  // leaves the head unanchored and the next cycle retries it. Without a sink (in-memory) it is
+  // always kept.
   anchor(headHash: string, highestSeq: number): AnchorRecord {
     const record: AnchorRecord = {
       seq: highestSeq,
       head_hash: headHash,
       timestamp: new Date().toISOString(),
     };
-    this.records.push(record);
-    this.sink?.append(record);
+    if (!this.sink) {
+      this.records.push(record);
+      return record;
+    }
+    this.sink.append(record);
+    const persisted = this.sink.persistedHead
+      ? this.sink.persistedHead()
+      : (() => {
+          const all = this.sink!.readAll();
+          return all.length > 0 ? all[all.length - 1] : undefined;
+        })();
+    if (persisted && persisted.seq === record.seq && persisted.head_hash === record.head_hash) {
+      this.records.push(record);
+    }
     return record;
+  }
+
+  // Diagnostic passthrough to the sink (null when there is no sink or it cannot report one).
+  integrityIssue(): string | null {
+    if (!this.sink?.integrityIssue) return null;
+    return this.sink.integrityIssue();
   }
 
   // Returns the most recently anchored record, or undefined if none.

@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from "fs";
 import { createHash } from "crypto";
 import { dirname } from "path";
 import { dataPath } from "../config/paths.js";
+import { assertStateOwned } from "../state-guard.js";
 
 // Persistent DSR overlay — a durable record of the GDPR legal overrides applied on top of
 // the operator's entitlements config. Kept DELIBERATELY SEPARATE from config/entitlements.json
@@ -68,10 +69,11 @@ export function loadDsrState(path: string): DsrState {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
+  } catch {
+    // The parser message quotes the content, which holds buyer ids: name the reason only.
     throw new Error(
       `[dsr-state] Corrupt DSR overlay at ${path} — refusing to start (fail-closed). ` +
-        `Cause: ${err instanceof Error ? err.message : String(err)}`
+        `Cause: invalid JSON`
     );
   }
   return validateDsrState(parsed, path);
@@ -89,8 +91,10 @@ export function validateDsrState(raw: unknown, source = "<memory>"): DsrState {
     throw new Error(`[dsr-state] ${source}: "restricted" must be an array of strings`);
   }
   const version = o["schema_version"];
-  if (version !== undefined && typeof version !== "number") {
-    throw new Error(`[dsr-state] ${source}: "schema_version" must be a number`);
+  // Absent = legacy raw ids, migrated on load. Any other version is unknown: treating it as legacy
+  // would hash its entries again and re-expose an erased buyer.
+  if (version !== undefined && version !== DSR_STATE_SCHEMA_VERSION) {
+    throw new Error(`[dsr-state] ${source}: "schema_version" must be absent or ${DSR_STATE_SCHEMA_VERSION}`);
   }
   return {
     schema_version: version as number | undefined,
@@ -104,6 +108,7 @@ function isStringArray(v: unknown): v is string[] {
 }
 
 export function saveDsrState(path: string, state: DsrState): void {
+  assertStateOwned();
   // Atomic write: a crash (SIGKILL, power loss) mid-write must never leave a torn file that
   // fails the node closed on the next boot. Write to a sibling temp file, then rename —
   // rename is atomic on POSIX within the same filesystem, so a reader always sees either the
