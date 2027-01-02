@@ -2,8 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { hashBuyerId, loadDsrState, saveDsrState, validateDsrState } from "../src/policy/dsr-state.js";
-import { EntitlementStore, type EntitlementsConfig } from "../src/policy/entitlements.js";
+import { erasedBuyerCheck, hashBuyerId, loadDsrState, saveDsrState, validateDsrState } from "../src/policy/dsr-state.js";
+import { EntitlementStore, type BuyerDsrStatus, type EntitlementsConfig } from "../src/policy/entitlements.js";
+import { setStateGuard } from "../src/state-guard.js";
 import { AllowedSurface } from "../src/policy/types.js";
 
 // A0 — persistent DSR overlay: DSR overrides (restrict/reinstate/erase) survive a restart,
@@ -263,5 +264,159 @@ describe("restrictions are independent of the config", () => {
     expect(full.get("buyer-b")).toBeUndefined();
     expect(full.isSuspended("buyer-a")).toBe(true);
     expect(full.isSuspended("buyer-b")).toBe(true);
+  });
+});
+
+// E05-1 — save failure must leave EntitlementStore memory unchanged, and status/erasure checks
+// must agree across v1 and legacy overlays.
+describe("save failure atomicity and DSR status", () => {
+  let dir: string;
+  let path: string;
+  const refuseSave = (): void => {
+    setStateGuard(() => {
+      throw new Error("save refused");
+    });
+  };
+  const snapshot = (store: EntitlementStore, ids: string[]): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const id of ids) {
+      out[id] = { has: store.has(id), suspended: store.isSuspended(id), status: store.status(id), erased: store.isErased(id) };
+    }
+    return out;
+  };
+  const seed = (state: { schema_version?: number; suppressed: string[]; restricted: string[] }): Buffer => {
+    saveDsrState(path, state);
+    return readFileSync(path);
+  };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "dsr-atomic-"));
+    path = join(dir, "dsr-state.json");
+  });
+
+  afterEach(() => {
+    setStateGuard(null);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("A1: failed suspend throws, keeps buyer served, and retries after recovery", () => {
+    const before = seed({ schema_version: 1, suppressed: [], restricted: [] });
+    const store = new EntitlementStore(CONFIG, path);
+    refuseSave();
+    expect(() => store.suspend("buyer-a")).toThrow("save refused");
+    expect(store.has("buyer-a")).toBe(true);
+    expect(store.get("buyer-a")).toBeDefined();
+    expect(store.isSuspended("buyer-a")).toBe(false);
+    expect(readFileSync(path).equals(before)).toBe(true);
+
+    setStateGuard(null);
+    expect(store.suspend("buyer-a")).toBe(true);
+    expect(store.isSuspended("buyer-a")).toBe(true);
+    expect(store.has("buyer-a")).toBe(false);
+  });
+
+  it("A2: failed reinstate throws and keeps buyer restricted and denied", () => {
+    const before = seed({ schema_version: 1, suppressed: [], restricted: ["buyer-a"] });
+    const store = new EntitlementStore(CONFIG, path);
+    expect(store.isSuspended("buyer-a")).toBe(true);
+    expect(store.has("buyer-a")).toBe(false);
+    refuseSave();
+    expect(() => store.reinstate("buyer-a")).toThrow("save refused");
+    expect(store.isSuspended("buyer-a")).toBe(true);
+    expect(store.get("buyer-a")).toBeUndefined();
+    expect(store.has("buyer-a")).toBe(false);
+    expect(readFileSync(path).equals(before)).toBe(true);
+
+    setStateGuard(null);
+    expect(store.reinstate("buyer-a")).toBe(true);
+    expect(store.isSuspended("buyer-a")).toBe(false);
+    expect(store.get("buyer-a")).toBeDefined();
+  });
+
+  it("A3: failed remove throws, leaves prior state intact, and retries return true", () => {
+    const before = seed({ schema_version: 1, suppressed: [], restricted: ["buyer-b"] });
+    const store = new EntitlementStore(CONFIG, path);
+    refuseSave();
+    expect(() => store.remove("buyer-a")).toThrow("save refused");
+    expect(store.has("buyer-a")).toBe(true);
+    expect(store.status("buyer-a")).toEqual({ in_config: true, restricted: false, erased: false });
+    expect(() => store.remove("buyer-b")).toThrow("save refused");
+    expect(store.isSuspended("buyer-b")).toBe(true);
+    expect(store.has("buyer-b")).toBe(false);
+    expect(store.status("buyer-b")).toEqual({ in_config: true, restricted: true, erased: false });
+    expect(readFileSync(path).equals(before)).toBe(true);
+
+    setStateGuard(null);
+    expect(store.remove("buyer-a")).toBe(true);
+    expect(store.remove("buyer-b")).toBe(true);
+    expect(store.status("buyer-a")).toEqual({ in_config: false, restricted: false, erased: true });
+    expect(store.status("buyer-b")).toEqual({ in_config: false, restricted: false, erased: true });
+  });
+
+  it("A4: after failed writes, a reopened store matches memory and bytes stay pre-failure", () => {
+    const check = (state: { schema_version?: number; suppressed: string[]; restricted: string[] }, act: (s: EntitlementStore) => void): void => {
+      const before = seed(state);
+      const store = new EntitlementStore(CONFIG, path);
+      refuseSave();
+      expect(() => act(store)).toThrow("save refused");
+      setStateGuard(null);
+      expect(readFileSync(path).equals(before)).toBe(true);
+      const reopened = new EntitlementStore(CONFIG, path);
+      const ids = ["buyer-a", "buyer-b"];
+      expect(snapshot(reopened, ids)).toEqual(snapshot(store, ids));
+    };
+    check({ schema_version: 1, suppressed: [], restricted: [] }, (s) => s.suspend("buyer-a"));
+    check({ schema_version: 1, suppressed: [], restricted: ["buyer-a"] }, (s) => s.reinstate("buyer-a"));
+    check({ schema_version: 1, suppressed: [], restricted: ["buyer-b"] }, (s) => s.remove("buyer-b"));
+  });
+
+  it("A5: erasedBuyerCheck recognises only suppressed buyers in v1, legacy and empty overlays", () => {
+    const v1 = erasedBuyerCheck({ schema_version: 1, suppressed: [hashBuyerId("erased-v1")], restricted: ["restricted-1"] });
+    expect(v1("erased-v1")).toBe(true);
+    expect(v1("restricted-1")).toBe(false);
+    expect(v1("other")).toBe(false);
+
+    const legacy = erasedBuyerCheck({ suppressed: ["erased-legacy"], restricted: [] });
+    expect(legacy("erased-legacy")).toBe(true);
+    expect(legacy("erased-v1")).toBe(false);
+    expect(legacy(hashBuyerId("erased-legacy"))).toBe(false);
+
+    const empty = erasedBuyerCheck({ schema_version: 1, suppressed: [], restricted: [] });
+    expect(empty("erased-v1")).toBe(false);
+    expect(empty("buyer-a")).toBe(false);
+
+    const legacyEmpty = erasedBuyerCheck({ suppressed: [], restricted: [] });
+    expect(legacyEmpty("buyer-a")).toBe(false);
+  });
+
+  it("A6: status yields five distinct outcomes and survives reopening", () => {
+    const cfg: EntitlementsConfig = {
+      entitlements: [
+        { buyer_id: "granted", surfaces: [AllowedSurface.DISCOVERY], scopes: ["gam.readonly"], phase: "phase-1-readonly" },
+        { buyer_id: "restricted-granted", surfaces: [AllowedSurface.DISCOVERY], scopes: ["gam.readonly"], phase: "phase-1-readonly" },
+        { buyer_id: "suppressed-granted", surfaces: [AllowedSurface.DISCOVERY], scopes: ["gam.readonly"], phase: "phase-1-readonly" },
+      ],
+    };
+    seed({
+      schema_version: 1,
+      suppressed: [hashBuyerId("suppressed-granted")],
+      restricted: ["restricted-granted", "restricted-only"],
+    });
+    const store = new EntitlementStore(cfg, path);
+    const expected: Record<string, BuyerDsrStatus> = {
+      granted: { in_config: true, restricted: false, erased: false },
+      "restricted-granted": { in_config: true, restricted: true, erased: false },
+      "restricted-only": { in_config: false, restricted: true, erased: false },
+      "suppressed-granted": { in_config: false, restricted: false, erased: true },
+      unknown: { in_config: false, restricted: false, erased: false },
+    };
+    for (const [id, st] of Object.entries(expected)) expect(store.status(id)).toEqual(st);
+    const distinct = new Set(Object.keys(expected).map((id) => JSON.stringify(store.status(id))));
+    expect(distinct.size).toBe(5);
+    expect(store.isErased("suppressed-granted")).toBe(true);
+    expect(store.isErased("granted")).toBe(false);
+
+    const reopened = new EntitlementStore(cfg, path);
+    for (const [id, st] of Object.entries(expected)) expect(reopened.status(id)).toEqual(st);
   });
 });

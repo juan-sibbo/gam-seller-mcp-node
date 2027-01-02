@@ -17,6 +17,14 @@
 // This is not a separate copy of the data. It runs only while the node is stopped (owner lease,
 // src/owner-lease.ts): against a live node the write would be ignored or undone by the server.
 //
+// Exit codes: 0 = the requested state is in force; 1 = usage, storage or fatal error; 3 = the
+// state directory is owned by the node or another operator command; 4 = not applied (unknown
+// buyer, or unrestrict of an erased buyer).
+//
+// Config resolution follows MCP_CONFIG_DIR. Without operator config the CLI falls back to the
+// bundled example like the node and prints a warning on stderr (stdout stays JSON-only). With
+// MCP_REQUIRE_OPERATOR_CONFIG=1 a demo fallback is fatal (exit 1) before any store is opened.
+//
 // The audit volume is opened with openVerifiedAudit() before any store is constructed: a suspect
 // ledger/anchor fails closed and nothing is written. DSR commands do not append to the ledger, so
 // they never initialize a genesis anchor. The default wiring validates config, audit, retention
@@ -30,6 +38,7 @@ import { openVerifiedAudit } from "../audit/open.js";
 import { EntitlementStore, loadEntitlementsFromFile } from "../policy/entitlements.js";
 import { DEV_DSR_STATE_PATH } from "../policy/dsr-state.js";
 import { loadDeploymentConfigFromFile } from "../config/deployment.js";
+import { assertOperatorConfigWhenRequired, demoFallbackFiles, isDemoMode } from "../config/resolve.js";
 import { DsrToolkit } from "./toolkit.js";
 import { IntentStore, DEV_INTENT_PATH } from "../intent/store.js";
 import { isEntrypoint } from "../entrypoint.js";
@@ -40,7 +49,7 @@ import { runAsStateOwner } from "../owner-lease.js";
 // resolved once at module load, so they cannot be redirected in-process — see config/paths).
 export type DsrToolkitLike = Pick<
   DsrToolkit,
-  "exportBuyer" | "restrictBuyer" | "unrestrictBuyer" | "suppressBuyer"
+  "exportBuyer" | "restrictBuyer" | "unrestrictBuyer" | "suppressBuyer" | "buyerStatus"
 > & {
   isPersistenceHealthy?: () => boolean;
 };
@@ -55,6 +64,9 @@ export interface DsrCliOptions {
 
 const COMMANDS = ["export", "restrict", "unrestrict", "suppress"] as const;
 type DsrCommand = (typeof COMMANDS)[number];
+type LineSink = (line: string) => void;
+
+export const EXIT_NOT_APPLIED = 4;
 
 const PERSISTENCE_ERROR =
   "[dsr] ERROR — the change could not be fully saved; fix the state directory and run the command again\n";
@@ -64,9 +76,16 @@ const PERSISTENCE_ERROR =
 // validation so a usage error never touches the disk. Order is deliberate: config and the
 // verified audit first, then retention and intents, and EntitlementStore LAST because its
 // constructor can migrate dsr-state.json and must not do so until everything else is valid.
-async function defaultToolkit(): Promise<DsrToolkitLike> {
+async function defaultToolkit(err: LineSink): Promise<DsrToolkitLike> {
   const deployment = loadDeploymentConfigFromFile();
   const entitlements = loadEntitlementsFromFile();
+  assertOperatorConfigWhenRequired();
+  if (isDemoMode()) {
+    err(
+      `[dsr] WARNING — no operator config for: ${demoFallbackFiles().join(", ")}. ` +
+        `Using the bundled example. Set MCP_CONFIG_DIR to your config directory.\n`
+    );
+  }
   const audit = await openVerifiedAudit();
   const retention = new RetentionService(deployment.retention, audit.anchor, DEV_ARCHIVE_PATH);
   // intents.json is the only store holding a raw buyer_id, so export/suppress must reach it
@@ -80,6 +99,7 @@ async function defaultToolkit(): Promise<DsrToolkitLike> {
     restrictBuyer: (buyerId) => toolkit.restrictBuyer(buyerId),
     unrestrictBuyer: (buyerId) => toolkit.unrestrictBuyer(buyerId),
     suppressBuyer: (buyerId) => toolkit.suppressBuyer(buyerId),
+    buyerStatus: (buyerId) => toolkit.buyerStatus(buyerId),
     isPersistenceHealthy: () =>
       audit.pseudonyms.isPersistenceHealthy() && intentStore.isPersistenceHealthy(),
   };
@@ -92,9 +112,128 @@ export function dsrArgsValid(argv: string[]): boolean {
   return Boolean(command && buyerId && COMMANDS.includes(command as DsrCommand));
 }
 
-// Returns a process exit code (0 = ok, 1 = usage/storage error). Deliberately does NOT call
-// process.exit itself so it stays unit-testable; the bin entry maps the return value to the
-// process exit code.
+function persistenceHealthy(toolkit: DsrToolkitLike): boolean {
+  return toolkit.isPersistenceHealthy?.() !== false;
+}
+
+// Art. 15/20: JSON only on stdout; a note on stderr when the node holds nothing to match.
+function exportCommand(
+  toolkit: DsrToolkitLike,
+  buyerId: string,
+  out: LineSink,
+  err: LineSink
+): number {
+  const result = toolkit.exportBuyer(buyerId);
+  out(JSON.stringify(result, null, 2) + "\n");
+  const { status } = result;
+  if (
+    !status.in_config &&
+    !status.restricted &&
+    !status.erased &&
+    result.pseudonym === null &&
+    result.active_intents.length === 0
+  ) {
+    err(
+      `[dsr] NOTE — the node holds nothing for ${buyerId} with this config. ` +
+        `Check the buyer_id and MCP_CONFIG_DIR.\n`
+    );
+  }
+  return 0;
+}
+
+// Art. 18: inspect status before writing so every outcome maps to one closed message.
+function restrictCommand(toolkit: DsrToolkitLike, buyerId: string, err: LineSink): number {
+  const status = toolkit.buyerStatus(buyerId);
+  const shouldApply = status.in_config && !status.restricted && !status.erased;
+  const applied = shouldApply && toolkit.restrictBuyer(buyerId);
+  // Success is reported from what the store did, never from the status read before.
+  if (applied !== shouldApply || !persistenceHealthy(toolkit)) {
+    err(PERSISTENCE_ERROR);
+    return 1;
+  }
+  if (status.erased) {
+    err(`[dsr] NO-OP — ${buyerId} is already erased (Art. 17); access stays denied\n`);
+    return 0;
+  }
+  if (status.restricted) {
+    err(`[dsr] NO-OP — ${buyerId} is already restricted (Art. 18); access stays denied\n`);
+    return 0;
+  }
+  if (applied) {
+    err(`[dsr] restricted ${buyerId} — entitlement suspended (Art. 18), persisted to overlay\n`);
+    return 0;
+  }
+  err(
+    `[dsr] NOT RESTRICTED — ${buyerId} is not in entitlements.json, so nothing was saved. ` +
+      `Check the buyer_id and MCP_CONFIG_DIR.\n`
+  );
+  return EXIT_NOT_APPLIED;
+}
+
+// Art. 18: lift a restriction; never grants access by itself (config still decides).
+function unrestrictCommand(toolkit: DsrToolkitLike, buyerId: string, err: LineSink): number {
+  const status = toolkit.buyerStatus(buyerId);
+  const applied = status.restricted && toolkit.unrestrictBuyer(buyerId);
+  if (applied !== status.restricted || !persistenceHealthy(toolkit)) {
+    err(PERSISTENCE_ERROR);
+    return 1;
+  }
+  if (status.erased) {
+    err(`[dsr] NOT LIFTED — ${buyerId} was erased (Art. 17) and cannot be reinstated\n`);
+    return EXIT_NOT_APPLIED;
+  }
+  if (applied) {
+    err(
+      `[dsr] unrestricted ${buyerId} — restriction lifted (Art. 18); access depends on entitlements.json\n`
+    );
+    return 0;
+  }
+  if (status.in_config) {
+    err(`[dsr] NO-OP — ${buyerId} was not under restriction\n`);
+    return 0;
+  }
+  err(
+    `[dsr] NOT LIFTED — ${buyerId} is not restricted and is not in entitlements.json. ` +
+      `Check the buyer_id and MCP_CONFIG_DIR.\n`
+  );
+  return EXIT_NOT_APPLIED;
+}
+
+// Art. 17: JSON only on stdout; warn when nothing was held so a typo is visible.
+function suppressCommand(
+  toolkit: DsrToolkitLike,
+  buyerId: string,
+  out: LineSink,
+  err: LineSink
+): number {
+  const result = toolkit.suppressBuyer(buyerId);
+  if (!persistenceHealthy(toolkit)) {
+    err(PERSISTENCE_ERROR);
+    return 1;
+  }
+  out(JSON.stringify(result, null, 2) + "\n");
+  err(
+    `[dsr] erasure saved for ${buyerId}. No local pseudonym key remains for this buyer. ` +
+      `This does not erase existing audit records or external copies.\n`
+  );
+  if (
+    !result.already_erased &&
+    !result.entitlement_removed &&
+    !result.restriction_removed &&
+    !result.key_shredded &&
+    result.intents_purged === 0
+  ) {
+    err(
+      `[dsr] NOTE — the node held nothing for ${buyerId}. The erasure is recorded and cannot be undone; ` +
+        `check the buyer_id.\n`
+    );
+  }
+  return 0;
+}
+
+// Returns a process exit code (0 = requested state in force, 1 = usage/storage error,
+// 4 = not applied). Deliberately does NOT call process.exit itself so it stays unit-testable;
+// the bin entry maps the return value to the process exit code.
 export async function runDsrCli(argv: string[], options: DsrCliOptions = {}): Promise<number> {
   const out = options.out ?? ((line) => void process.stdout.write(line));
   const err = options.err ?? ((line) => void process.stderr.write(line));
@@ -105,51 +244,17 @@ export async function runDsrCli(argv: string[], options: DsrCliOptions = {}): Pr
     return 1;
   }
 
-  const toolkit = await (options.makeToolkit ?? defaultToolkit)();
+  const toolkit = await (options.makeToolkit ? options.makeToolkit() : defaultToolkit(err));
 
   switch (command as DsrCommand) {
     case "export":
-      out(JSON.stringify(toolkit.exportBuyer(buyerId), null, 2) + "\n");
-      return 0;
-    case "restrict": {
-      const restricted = toolkit.restrictBuyer(buyerId);
-      if (toolkit.isPersistenceHealthy?.() === false) {
-        err(PERSISTENCE_ERROR);
-        return 1;
-      }
-      err(
-        restricted
-          ? `[dsr] restricted ${buyerId} — entitlement suspended (Art. 18), persisted to overlay\n`
-          : `[dsr] NO-OP — ${buyerId} has no active entitlement to restrict (check the buyer_id)\n`
-      );
-      return 0;
-    }
-    case "unrestrict": {
-      const reinstated = toolkit.unrestrictBuyer(buyerId);
-      if (toolkit.isPersistenceHealthy?.() === false) {
-        err(PERSISTENCE_ERROR);
-        return 1;
-      }
-      err(
-        reinstated
-          ? `[dsr] unrestricted ${buyerId} — restriction lifted (Art. 18); access depends on entitlements.json\n`
-          : `[dsr] NO-OP — ${buyerId} was not under restriction\n`
-      );
-      return 0;
-    }
-    case "suppress": {
-      const result = toolkit.suppressBuyer(buyerId);
-      if (toolkit.isPersistenceHealthy?.() === false) {
-        err(PERSISTENCE_ERROR);
-        return 1;
-      }
-      out(JSON.stringify(result, null, 2) + "\n");
-      err(
-        `[dsr] crypto-shred ${result.key_shredded ? "done" : "no-op (no key)"} — ` +
-          `${result.anonymized_hot_entries + result.anonymized_archived_entries} entries now irreversibly anonymous\n`
-      );
-      return 0;
-    }
+      return exportCommand(toolkit, buyerId, out, err);
+    case "restrict":
+      return restrictCommand(toolkit, buyerId, err);
+    case "unrestrict":
+      return unrestrictCommand(toolkit, buyerId, err);
+    case "suppress":
+      return suppressCommand(toolkit, buyerId, out, err);
   }
 }
 

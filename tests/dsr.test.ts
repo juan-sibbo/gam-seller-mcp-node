@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { DsrToolkit } from "../src/dsr/toolkit.js";
@@ -16,6 +16,7 @@ import { createMemoryIntentStore } from "../src/intent/store.js";
 // S6 F4 — DSR toolkit (gdpr-analysis §Q2): access/portability, restriction, erasure
 
 const BUYER = "test-buyer-001";
+const UNKNOWN = "unknown-buyer";
 const POLICY_REQ = {
   buyer_id: BUYER,
   surface: AllowedSurface.DISCOVERY,
@@ -44,7 +45,7 @@ describe("DsrToolkit — exportBuyer (Art. 15/20)", () => {
 
     expect(result.entitlement).not.toBeNull();
     expect(result.hot_ledger_entries).toHaveLength(2);
-    expect(result.pseudonym.startsWith("psn_")).toBe(true);
+    expect(result.pseudonym).toMatch(/^psn_/);
     expect(result.generated_at).toBeTruthy();
   });
 
@@ -163,7 +164,7 @@ describe("DsrToolkit — suppressBuyer (Art. 17 via crypto-shredding)", () => {
     expect(ledger.replayVerify().valid).toBe(true);           // hash-chain untouched
     expect(policy.decide(POLICY_REQ).outcome).toBe("DENY");   // no entitlement
     expect(pseudonyms.hasKey(BUYER)).toBe(false);             // key destroyed
-    // A fresh export can no longer correlate: new key → new pseudonym → 0 matches
+    // A fresh export can no longer correlate: no key -> no pseudonym -> 0 matches
     expect(toolkit.exportBuyer(BUYER).hot_ledger_entries).toHaveLength(0);
   });
 
@@ -173,6 +174,102 @@ describe("DsrToolkit — suppressBuyer (Art. 17 via crypto-shredding)", () => {
     expect(result.key_shredded).toBe(false);
     expect(result.entitlement_removed).toBe(false);
     expect(result.anonymized_hot_entries).toBe(0);
+  });
+});
+
+describe("DsrToolkit — status and erasure metadata", () => {
+  it("C1: suppress clears the pseudonym and export reports erased with no key", () => {
+    const { pseudonyms, ledger, toolkit } = buildFixture();
+    ledger.append(EventClass.BUYER_AUTHENTICATION, {}, { buyer_id: BUYER });
+    expect(pseudonyms.hasKey(BUYER)).toBe(true);
+
+    toolkit.suppressBuyer(BUYER);
+    const exported = toolkit.exportBuyer(BUYER);
+
+    expect(exported.pseudonym).toBeNull();
+    expect(exported.status).toEqual({ in_config: false, restricted: false, erased: true });
+    expect(exported.status.erased).toBe(true);
+    expect(pseudonyms.hasKey(BUYER)).toBe(false);
+  });
+
+  it("C2: export of an unknown buyer reports no state and creates no key", () => {
+    const { pseudonyms, toolkit } = buildFixture();
+    const exported = toolkit.exportBuyer(UNKNOWN);
+
+    expect(exported.status).toEqual({ in_config: false, restricted: false, erased: false });
+    expect(exported.pseudonym).toBeNull();
+    expect(pseudonyms.hasKey(UNKNOWN)).toBe(false);
+  });
+
+  it("C3: restricted export has null entitlement and status.in_config distinguishes a grant", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsr-status-"));
+    try {
+      const statePath = join(dir, "dsr-state.json");
+      writeFileSync(
+        statePath,
+        JSON.stringify({ schema_version: 1, suppressed: [], restricted: ["unconfigured-restricted"] }),
+        "utf-8"
+      );
+
+      const grantedStore = new EntitlementStore(TEST_ENTITLEMENTS_DEMO_CONFIG);
+      const grantedToolkit = new DsrToolkit({ store: grantedStore, ledger: createMemoryLedger() });
+      grantedToolkit.restrictBuyer(BUYER);
+      const granted = grantedToolkit.exportBuyer(BUYER);
+
+      const ungrantedStore = new EntitlementStore(TEST_ENTITLEMENTS_DEMO_CONFIG, statePath);
+      const ungrantedToolkit = new DsrToolkit({ store: ungrantedStore, ledger: createMemoryLedger() });
+      const ungranted = ungrantedToolkit.exportBuyer("unconfigured-restricted");
+
+      expect(granted.entitlement).toBeNull();
+      expect(granted.status.in_config).toBe(true);
+      expect(granted.status.restricted).toBe(true);
+      expect(ungranted.entitlement).toBeNull();
+      expect(ungranted.status.in_config).toBe(false);
+      expect(ungranted.status.restricted).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("C5: suppress finishes an interrupted erasure and counts entries from the surviving key", () => {
+    const pseudonyms = createMemoryPseudonyms();
+    const ledger = createMemoryLedger(pseudonyms);
+    const store = new EntitlementStore(TEST_ENTITLEMENTS_DEMO_CONFIG);
+    ledger.append(EventClass.BUYER_AUTHENTICATION, {}, { buyer_id: BUYER });
+    ledger.append(EventClass.FORECAST_REQUEST, { buyer_id: BUYER });
+    store.remove(BUYER); // erasure recorded; the key intentionally survived the crash
+    pseudonyms.blockErased((id) => store.isErased(id));
+    const toolkit = new DsrToolkit({ store, ledger });
+
+    const result = toolkit.suppressBuyer(BUYER);
+
+    expect(result.already_erased).toBe(true);
+    expect(result.anonymized_hot_entries).toBe(2);
+    expect(result.key_shredded).toBe(true);
+    expect(pseudonyms.hasKey(BUYER)).toBe(false);
+  });
+
+  it("C9: suppress reports restriction_removed for a restricted buyer outside the config", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsr-suppress-"));
+    try {
+      const statePath = join(dir, "dsr-state.json");
+      writeFileSync(
+        statePath,
+        JSON.stringify({ schema_version: 1, suppressed: [], restricted: ["outside-buyer"] }),
+        "utf-8"
+      );
+      const store = new EntitlementStore(TEST_ENTITLEMENTS_DEMO_CONFIG, statePath);
+      const toolkit = new DsrToolkit({ store, ledger: createMemoryLedger() });
+
+      const result = toolkit.suppressBuyer("outside-buyer");
+
+      expect(result.already_erased).toBe(false);
+      expect(result.restriction_removed).toBe(true);
+      expect(result.entitlement_removed).toBe(false);
+      expect(store.status("outside-buyer")).toEqual({ in_config: false, restricted: false, erased: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
