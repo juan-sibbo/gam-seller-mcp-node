@@ -366,6 +366,21 @@ operator decision that leaves the earlier evidence without value.
 The node cannot detect the disappearance of `dsr-state.json` (the ledger has no event for it) or of
 the private key (a new key is generated and issued tokens stop working).
 
+#### Urgent revocation while `dsr-state.json` is damaged
+
+`issue-token` and `revoke-token` also read `dsr-state.json`, so they refuse to run if it cannot be
+read. The node does not start with that file either.
+
+1. **Keep the service stopped.** While it is stopped, this node accepts no token. If a node is still
+   running, stop it: it loaded its state earlier and would keep serving.
+2. Copy `data` and `keys`.
+3. Fix the permissions, or restore the complete set from one coherent copy. Do not delete
+   `dsr-state.json` or replace it with an empty one: the node would start and serve restricted and
+   erased buyers that the config still grants.
+4. Repeat the restrictions, erasures and revocations made after that copy.
+5. Run the urgent `revoke-token` and check for code 0.
+6. Run the pre-start check, then start the node.
+
 ## Rotating keys
 
 RS256 keys are stored in `keys/node-rs256.private.jwk.json` (gitignored). To rotate:
@@ -406,17 +421,14 @@ docker compose start seller-mcp-node
 ```
 
 Run the CLI with the same `MCP_CONFIG_DIR`, `MCP_DATA_DIR`, `MCP_KEYS_DIR` and anchor settings as
-the node. Without `MCP_CONFIG_DIR`, an npm install reads the bundled example config: restrictions
-and erasures already saved are kept, but `restrict` answers `NO-OP` for a buyer that is not in that
-example, and nothing is restricted. Read the message: a `NO-OP` also exits with code 0.
+the node, and with `MCP_REQUIRE_OPERATOR_CONFIG=1`. With that variable the CLI exits with code 1 and
+changes no DSR state if `deployment.json` or `entitlements.json` is missing from your config
+directory. Without it, the CLI falls back to the bundled example config and prints a warning on
+stderr; stdout stays valid JSON.
 
 Restrictions and erasures live in `dsr-state.json`, apart from `entitlements.json`. Removing a buyer
 from the config and adding them back later does not lift a restriction. `unrestrict` lifts it even
 if the buyer is not in the config, and grants nothing: access still depends on `entitlements.json`.
-
-Versions up to 0.12.0 could drop a restriction from `dsr-state.json` when the buyer was not in the
-config. The ledger does not record it. After upgrading, compare the file with your own record of
-requests and repeat the missing ones.
 
 To drive the toolkit programmatically from an installed package, import it from the built
 distribution (not `src/`, which is not shipped):
@@ -428,6 +440,123 @@ import { DsrToolkit } from "gam-seller-mcp-node/dist/dsr/toolkit.js";
 
 See [`src/dsr/toolkit.ts`](../src/dsr/toolkit.ts) for the API and [`src/dsr/cli.ts`](../src/dsr/cli.ts)
 for the CLI that wraps it.
+
+### Exit codes
+
+Exit code 0 means the state you asked for is in force. Check the code and the message.
+
+| Command | Buyer | Result | Code |
+| --- | --- | --- | --- |
+| `restrict` | In the config, not restricted | Restriction saved | 0 |
+| `restrict` | Already restricted, in the config or not | Nothing changes; the restriction stays | 0 |
+| `restrict` | Already erased | Nothing changes; access stays denied | 0 |
+| `restrict` | Unknown | **Nothing is restricted** | 4 |
+| `unrestrict` | Restricted | Restriction lifted; access still depends on `entitlements.json` | 0 |
+| `unrestrict` | In the config, not restricted | Nothing changes | 0 |
+| `unrestrict` | Erased or unknown | Nothing changes | 4 |
+| `suppress` | Any | Erasure saved; a note on stderr if the node held nothing for that id | 0 |
+| `export` | Any | JSON on stdout; a note on stderr if the node holds nothing for that id | 0 |
+
+Any command can also return 1 (usage, configuration or storage error) or 3 (a node is running on this
+state directory). After a 1, do not assume the change was saved: fix the cause, run the command
+again and check with `export`.
+
+An unknown buyer is one that is not in `entitlements.json`, not restricted and not erased. Versions
+up to 0.12.0 returned 0 for an unknown buyer, so a 0 in an old script log does not prove that a
+restriction was applied.
+
+### Reading an export
+
+`export` changes no key and creates none. Its `status` field tells the cases apart:
+
+| `in_config` | `restricted` | `erased` | Meaning |
+| --- | --- | --- | --- |
+| true | false | false | Has a grant and is not restricted |
+| true | true | false | Restricted; the grant exists but is not served |
+| false | true | false | Restricted, with no grant in this config |
+| false | false | true | Erased; denied even if the config grants access |
+| false | false | false | Unknown to this node with this config |
+
+`pseudonym` is `null` when the node holds no key for that buyer. The ledger lists are then empty
+because entries cannot be matched, not because no entry was ever written.
+
+### Recovering lost restrictions
+
+Versions up to 0.12.0 could drop a restriction from `dsr-state.json` when the buyer was not in the
+config. Neither that loss nor the loss of the whole file leaves a trace in the ledger. The only
+reference is **your own record of requests**. Follow these steps after upgrading from those versions,
+after restoring a copy, or if `dsr-state.json` was lost, and before handling new requests:
+
+1. Stop the node and keep it stopped until step 7. Copy `data` and `keys` together.
+2. Set the environment as above, with `MCP_REQUIRE_OPERATOR_CONFIG=1`.
+3. List every buyer in your record whose restriction or erasure should be in force, with its exact
+   `buyer_id`.
+4. Run `export <buyer_id>` for each one and compare `status` with your record.
+5. Repeat what is missing:
+   - **Restriction.** Run `restrict <buyer_id>`. Code 4 means the buyer is not in
+     `entitlements.json`, so nothing was saved. If your record confirms the id, add its grant while
+     the node is stopped, run `restrict` again, check for code 0, and remove the grant if the buyer
+     should not have one. The restriction stays.
+   - **Erasure.** Check the id twice, then run `suppress <buyer_id>`. An erasure cannot be undone,
+     and a mistyped id stays blocked.
+6. Run the pre-start check below.
+7. Start the node.
+
+If your record is incomplete, the node cannot tell you what is missing. Resolve that with whoever is
+responsible for privacy in your organization before you start the node.
+
+### Pre-start check
+
+Before starting the node after any of these operations, confirm all of the following:
+
+- [ ] The node has been stopped since the first command, and no command returned 3.
+- [ ] Every command ended with code 0. Each 1 or 4 was resolved and the command repeated.
+- [ ] `export` shows `restricted: true` for every restriction in your record.
+- [ ] `export` shows `erased: true` and `pseudonym: null` for every erasure.
+- [ ] No buyer in your record appears as unknown.
+- [ ] The config directory is the one the node will use, and stderr shows no example-config warning.
+- [ ] Token revocations made after the restored copy have been repeated.
+
+After starting, `/health` must report `persistence_healthy: true`. If you hold a test token for a
+restricted buyer, a call with it must return `AUTH_FAILED`. That error alone does not tell you why:
+unknown, restricted and erased buyers get the same answer.
+
+### Interrupted erasure
+
+If `suppress` stops halfway or returns 1, run it again with the node stopped. Once the erasure is
+recorded in `dsr-state.json`, the node denies the buyer and does not use a key that was left behind,
+but it does not delete that key at boot. Only repeating `suppress` completes the deletion.
+
+### Tokens of an erased buyer
+
+Tokens issued before the erasure stop working, and `issue-token` refuses that `buyer_id`. You can
+still revoke an old token: the revocation is recorded without the buyer. To trade again, the buyer
+needs a new `buyer_id`.
+
+### What an erasure does and does not do
+
+`suppress` removes the buyer's access, purges its intents from this node and deletes its local
+pseudonym key. When it finishes with code 0:
+
+> No local pseudonym key remains for this buyer. This does not erase existing audit records or
+> external copies.
+
+- **Audit records stay.** The ledger and its archive keep their entries until retention removes
+  them. Without the key, the node can no longer match them to the buyer.
+  The `anonymized_*` counts in the result are the entries the node could match before it deleted the
+  key; the field name is not a guarantee of anonymity.
+- **Links may remain outside the node.** Token issuance entries keep the token id (`jti`) next to the
+  pseudonym. A buyer token carries `sub` and `jti` in readable form, so someone who holds an old
+  token and a copy of the ledger may be able to link them. This is inferred from the data format; it
+  has not been tested. Treat stored tokens as identifying data.
+- **Copies are not reached.** Backups of `data` can contain the old key and intents. Handoff
+  deliveries, CRM records and logs outside the node are not changed. Restoring a copy made before the
+  erasure brings the data back: run `suppress` again before starting the node.
+- **The recorded hash is not secret.** `dsr-state.json` keeps a SHA-256 of the erased `buyer_id` so it
+  can recognise it. A short or predictable id can be guessed by trying candidates.
+
+This section describes what the software does. It is not a statement that data is anonymous or that a
+legal obligation is met; your privacy lead decides that.
 
 ## Closing the handoff loop
 

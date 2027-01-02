@@ -213,3 +213,132 @@ describe("AuditLedger — pseudonymization invariant (raw buyer_id never in the 
     expect(pseudonyms.hasKey("buyer-a")).toBe(false);
   });
 });
+
+// E05-2 - GDPR Art. 17 erasure: an erased buyer must never regain a pseudonym key.
+describe("PseudonymService / AuditLedger - erased buyer (Art. 17)", () => {
+  it("B1 lookup of an unknown buyer is null and leaves the key store untouched", () => {
+    const dir = mkdtempSync(join(tmpdir(), "psn-erasure-"));
+    try {
+      const path = join(dir, "keys.json");
+      const service = new PseudonymService(path);
+      service.pseudonymize("known-buyer");
+      const before = readFileSync(path);
+      expect(service.lookup("unknown-buyer")).toBeNull();
+      expect(service.hasKey("unknown-buyer")).toBe(false);
+      expect(readFileSync(path).equals(before)).toBe(true);
+      expect(service.keyCount()).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B2 lookup of a known buyer matches pseudonymize and does not refresh last_used_at", async () => {
+    const service = createMemoryPseudonyms();
+    const pseudo = service.pseudonymize("known-buyer");
+    const cutoff = Date.now() + 1;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(service.lookup("known-buyer")).toBe(pseudo);
+    // A lookup that refreshed the clock would survive this sweep.
+    expect(service.shredInactive(cutoff)).toBe(1);
+    expect(service.hasKey("known-buyer")).toBe(false);
+  });
+
+  it("B3 append for an erased buyer drops buyer_id from both slots, creates no key, and keeps the chain valid", () => {
+    const pseudonyms = createMemoryPseudonyms();
+    const ledger = createMemoryLedger(pseudonyms);
+    pseudonyms.blockErased((id) => id === "erased-buyer");
+
+    const entry = ledger.append(
+      EventClass.TOKEN_REVOCATION,
+      { reason: "erasure", buyer_id: "erased-buyer" },
+      { buyer_id: "erased-buyer", request_id: "jti-erased-1" }
+    );
+
+    expect(entry.buyer_id).toBeUndefined();
+    expect(entry.payload["buyer_id"]).toBeUndefined();
+    expect("buyer_id" in entry.payload).toBe(false);
+    expect(pseudonyms.hasKey("erased-buyer")).toBe(false);
+    expect(pseudonyms.keyCount()).toBe(0);
+    expect(ledger.replayVerify().valid).toBe(true);
+    expect(JSON.stringify(ledger.allEntries())).not.toContain("erased-buyer");
+  });
+
+  it("B4 an erased buyer whose key survived a crash keeps the key untouched and unscoped", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "psn-erasure-"));
+    try {
+      const path = join(dir, "keys.json");
+      const pseudonyms = new PseudonymService(path);
+      const oldPseudonym = pseudonyms.pseudonymize("erased-buyer");
+      const cutoff = Date.now() + 1;
+      const before = readFileSync(path);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      pseudonyms.blockErased((id) => id === "erased-buyer");
+
+      const ledger = createMemoryLedger(pseudonyms);
+      const entry = ledger.append(
+        EventClass.TOKEN_REVOCATION,
+        { buyer_id: "erased-buyer" },
+        { buyer_id: "erased-buyer" }
+      );
+
+      expect(entry.buyer_id).toBeUndefined();
+      expect("buyer_id" in entry.payload).toBe(false);
+      expect(readFileSync(path).equals(before)).toBe(true);
+      expect(pseudonyms.lookup("erased-buyer")).toBe(oldPseudonym);
+      // Key still present and unaware of the append: it expires at the old cutoff.
+      expect(pseudonyms.shredInactive(cutoff)).toBe(1);
+      expect(pseudonyms.hasKey("erased-buyer")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B5 direct pseudonymize of an erased buyer throws without naming it and creates no key", () => {
+    const service = createMemoryPseudonyms();
+    service.pseudonymize("other-buyer");
+    service.blockErased((id) => id === "erased-buyer");
+
+    let caught: unknown;
+    try {
+      service.pseudonymize("erased-buyer");
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message.length).toBeGreaterThan(0);
+    expect(message).not.toContain("erased-buyer");
+    expect(service.hasKey("erased-buyer")).toBe(false);
+    expect(service.keyCount()).toBe(1);
+  });
+
+  it("B6 another buyer in the same ledger keeps pseudonym and correlation", () => {
+    const pseudonyms = createMemoryPseudonyms();
+    const ledger = createMemoryLedger(pseudonyms);
+    const first = ledger.append(EventClass.BUYER_AUTHENTICATION, {}, { buyer_id: "other-buyer" });
+    ledger.append(EventClass.FORECAST_REQUEST, {}, { buyer_id: "erased-buyer" });
+    pseudonyms.shred("erased-buyer");
+    pseudonyms.blockErased((id) => id === "erased-buyer");
+    ledger.append(EventClass.FORECAST_REQUEST, {}, { buyer_id: "erased-buyer" });
+    const second = ledger.append(
+      EventClass.FORECAST_REQUEST,
+      { buyer_id: "other-buyer" },
+      { buyer_id: "other-buyer" }
+    );
+
+    expect(second.buyer_id).toBe(first.buyer_id);
+    expect(pseudonyms.pseudonymize("other-buyer")).toBe(first.buyer_id);
+    expect(ledger.replayVerify().valid).toBe(true);
+  });
+
+  it("B7 a key shredded by shred() without erasure is recreated and unlinkable", () => {
+    const service = createMemoryPseudonyms();
+    const before = service.pseudonymize("shredded-buyer");
+    expect(service.shred("shredded-buyer")).toBe(true);
+    expect(service.hasKey("shredded-buyer")).toBe(false);
+    const after = service.pseudonymize("shredded-buyer");
+    expect(after).not.toBe(before);
+    expect(service.hasKey("shredded-buyer")).toBe(true);
+  });
+});

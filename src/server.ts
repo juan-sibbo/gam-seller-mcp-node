@@ -178,8 +178,10 @@ function buildServer(deps: ServerDeps): McpServer {
   // its token, so a caller can never act as another buyer (the pre-v0.4 impersonation
   // hole). No token → no derivable identity → deny (require_auth posture, A3).
   // Revocation or invalid token → AUTH_FAILED (soap-fault-redaction-signoff §4 Option A).
-  // Emits BUYER_AUTHENTICATION only for a verified buyer identity (allow) or a revoked jti
-  // (deny, no buyer_id); unverified junk never reaches the ledger. The ledger pseudonymizes buyer_id.
+  // Emits BUYER_AUTHENTICATION only for a verified buyer identity (allow), an erased buyer
+  // (deny, no buyer_id) or a revoked jti (deny, no buyer_id); unverified junk never reaches the
+  // ledger. An erased buyer (Art. 17) stays denied before any allow or pseudonym is created.
+  // The ledger pseudonymizes buyer_id.
   async function authenticate(
     token: string | undefined,
     surface: AllowedSurface,
@@ -190,6 +192,10 @@ function buildServer(deps: ServerDeps): McpServer {
     if (validation.valid) {
       const buyer_id = validation.claims?.sub ?? "";
       if (buyer_id === "") return null;
+      if (store.isErased(buyer_id)) {
+        ledger.append(EventClass.BUYER_AUTHENTICATION, { outcome: "deny", surface }, { buyer_id: "", request_id });
+        return null;
+      }
       ledger.append(EventClass.BUYER_AUTHENTICATION, { outcome: "allow", surface }, { buyer_id, request_id });
       return { buyer_id };
     }

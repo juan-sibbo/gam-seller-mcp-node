@@ -40,6 +40,18 @@ export function hashBuyerId(buyer_id: string): string {
   return createHash("sha256").update(buyer_id, "utf8").digest("hex");
 }
 
+// Normalized suppression hashes: v1 stores hashes, a legacy overlay stores raw ids that must be
+// hashed on read. Shared by erasedBuyerCheck and EntitlementStore so this lives in one place (#83).
+export function suppressedHashes(state: DsrState): string[] {
+  const legacy = state.schema_version !== DSR_STATE_SCHEMA_VERSION;
+  return state.suppressed.map((entry) => (legacy ? hashBuyerId(entry) : entry));
+}
+
+export function erasedBuyerCheck(state: DsrState): (buyer_id: string) => boolean {
+  const hashes = new Set(suppressedHashes(state));
+  return (buyer_id: string) => hashes.has(hashBuyerId(buyer_id));
+}
+
 export const DEV_DSR_STATE_PATH = dataPath("dsr-state.json");
 
 export function emptyDsrState(): DsrState {

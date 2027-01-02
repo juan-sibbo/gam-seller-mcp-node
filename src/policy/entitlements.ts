@@ -2,7 +2,14 @@ import { readFileSync } from "fs";
 import { resolveConfigPath } from "../config/resolve.js";
 import type { Entitlement } from "./types.js";
 import { AllowedSurface } from "./types.js";
-import { loadDsrState, saveDsrState, hashBuyerId, DSR_STATE_SCHEMA_VERSION, type DsrState } from "./dsr-state.js";
+import {
+  loadDsrState,
+  saveDsrState,
+  hashBuyerId,
+  suppressedHashes,
+  DSR_STATE_SCHEMA_VERSION,
+  type DsrState,
+} from "./dsr-state.js";
 
 // Entitlements loaded from config — one entry per buyer_id.
 // Production: replace with signed config file or DB read gated by policy.
@@ -18,16 +25,22 @@ export interface EntitlementsConfig {
   entitlements: Entitlement[];
 }
 
+export interface BuyerDsrStatus {
+  in_config: boolean;
+  restricted: boolean;
+  erased: boolean;
+}
+
 export class EntitlementStore {
   private readonly index: Map<string, Entitlement>;
   // Art. 18 GDPR restriction: raw buyer_ids whose access is suspended. Kept separate from the
   // config-derived index — a restriction is a data subject's right, independent of whether the
   // operator config currently grants the buyer (and must survive config changes / DSR commands
   // on other buyers). get() returns undefined for restricted ids (Policy Engine DENY).
-  private readonly restricted: Set<string>;
+  private restricted: Set<string>;
   // Art. 17 GDPR erasure: buyer_ids removed by a data-subject request. Tracked so the
   // erasure is durable across restarts and survives a later config re-grant.
-  private readonly erased: Set<string>;
+  private erased: Set<string>;
   // When set, DSR overrides (restrict/reinstate/erase) are persisted to this overlay file
   // and re-applied on construction. Null = pure in-memory store (unchanged legacy behavior).
   private readonly persistPath: string | null;
@@ -41,7 +54,7 @@ export class EntitlementStore {
       const migrated = this.applyOverlay(loadDsrState(persistPath));
       // A legacy overlay stored raw buyer_ids in `suppressed`; applyOverlay hashed them into
       // `erased`. Re-persist once so the raw ids are replaced on disk by their hashes (#83).
-      if (migrated) this.persist();
+      if (migrated) this.persist(this.restricted, this.erased);
     }
   }
 
@@ -53,9 +66,8 @@ export class EntitlementStore {
   // mutated here. Returns true if a legacy overlay was migrated.
   private applyOverlay(state: DsrState): boolean {
     const legacy = state.schema_version !== DSR_STATE_SCHEMA_VERSION;
-    for (const entry of state.suppressed) {
-      // v1 entries are already hashes; legacy entries are raw and must be hashed now.
-      this.erased.add(legacy ? hashBuyerId(entry) : entry);
+    for (const hash of suppressedHashes(state)) {
+      this.erased.add(hash);
     }
     // `restricted` is always the raw buyer_id (a reversible Art. 18 restriction). Keep every
     // non-erased id regardless of config membership; erasure takes precedence over restriction.
@@ -67,12 +79,12 @@ export class EntitlementStore {
   }
 
   // Write the current DSR override set to the overlay file. No-op for in-memory stores.
-  private persist(): void {
+  private persist(restricted: Set<string>, erased: Set<string>): void {
     if (!this.persistPath) return;
     saveDsrState(this.persistPath, {
       schema_version: DSR_STATE_SCHEMA_VERSION,
-      suppressed: [...this.erased], // hashes (#83)
-      restricted: [...this.restricted], // raw (reversible Art. 18)
+      suppressed: [...erased], // hashes (#83)
+      restricted: [...restricted], // raw (reversible Art. 18)
     });
   }
 
@@ -95,16 +107,20 @@ export class EntitlementStore {
     if (this.erased.has(hashBuyerId(buyer_id))) return false;
     if (this.restricted.has(buyer_id)) return false;
     if (!this.index.has(buyer_id)) return false;
-    this.restricted.add(buyer_id);
-    this.persist();
+    const restricted = new Set(this.restricted);
+    restricted.add(buyer_id);
+    this.persist(restricted, this.erased);
+    this.restricted = restricted;
     return true;
   }
 
   // Lift an Art. 18 restriction. Never creates a grant: an unconfigured buyer stays undefined.
   reinstate(buyer_id: string): boolean {
     if (!this.restricted.has(buyer_id)) return false;
-    this.restricted.delete(buyer_id);
-    this.persist();
+    const restricted = new Set(this.restricted);
+    restricted.delete(buyer_id);
+    this.persist(restricted, this.erased);
+    this.restricted = restricted;
     return true;
   }
 
@@ -112,13 +128,33 @@ export class EntitlementStore {
     return this.restricted.has(buyer_id);
   }
 
+  isErased(buyer_id: string): boolean {
+    return this.erased.has(hashBuyerId(buyer_id));
+  }
+
+  status(buyer_id: string): BuyerDsrStatus {
+    const erased = this.isErased(buyer_id);
+    return {
+      in_config: !erased && this.index.has(buyer_id),
+      restricted: !erased && this.restricted.has(buyer_id),
+      erased,
+    };
+  }
+
   // DSR erasure (Art. 17): remove the record entirely (active or restricted) and record the
   // erasure durably, so it persists across restarts and is not undone by a later config re-grant.
   remove(buyer_id: string): boolean {
-    const removed = this.index.delete(buyer_id);
-    this.restricted.delete(buyer_id);
-    this.erased.add(hashBuyerId(buyer_id)); // store the hash, never the raw id (#83)
-    this.persist();
+    const restricted = new Set(this.restricted);
+    restricted.delete(buyer_id);
+    const erased = new Set(this.erased);
+    erased.add(hashBuyerId(buyer_id)); // store the hash, never the raw id (#83)
+    const removed = this.index.has(buyer_id);
+    // Persist before mutating either the index or the override sets, so a failed save leaves
+    // memory exactly as it was and the operation can be retried.
+    this.persist(restricted, erased);
+    this.index.delete(buyer_id);
+    this.restricted = restricted;
+    this.erased = erased;
     return removed;
   }
 }

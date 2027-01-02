@@ -15,11 +15,15 @@ import { assertStateOwned } from "../state-guard.js";
 //   were ever ruled personal data, the ledger itself already carries none in clear.
 // - Same buyer → same pseudonym: internal correlation for audit/security is preserved
 //   (Recital 49 legitimate interest intact).
-// - CRYPTO-SHREDDING: destroying one buyer's key makes ALL its ledger entries
-//   irreversibly anonymous WITHOUT touching the hash-chain — this resolves the
-//   structural tension between Art. 17 (erasure) and an append-only immutable ledger.
-//   After a shred, a re-appearing buyer_id gets a FRESH key, so new entries are
-//   unlinkable to pre-shred history.
+// - CRYPTO-SHREDDING: without a buyer's key the node can no longer match its ledger entries
+//   to the buyer. The entries and the hash-chain are untouched, which is how an erasure
+//   (Art. 17) coexists with an append-only ledger. It is not a guarantee of anonymity: an
+//   entry can still be linked through data kept elsewhere, such as an old token or a backup.
+//   After an inactivity shred, a re-appearing buyer_id gets a FRESH key, so new
+//   entries are unlinkable to pre-shred history. An ERASED buyer (Art. 17, see
+//   blockErased()) is different: it NEVER gets a new key, lookup() only reads an
+//   existing one, and append/payload drop the identifier so later revocation audits
+//   cannot recreate the key or write the buyer_id in clear again.
 //
 // The key store is a local gitignored file in dev (same pattern as denylist).
 //
@@ -79,6 +83,9 @@ export class PseudonymService {
   private readonly keys: Map<string, KeyRecord>;
   private readonly persistPath: string | null;
   private readonly durability = new DurabilityHealth("pseudonym", "key store");
+  // External erasure predicate (installed via blockErased). Kept as a callback so this
+  // service does not own DSR state; null means no buyer is treated as erased.
+  private erasedCheck: ((buyer_id: string) => boolean) | null = null;
 
   constructor(persistPath: string | null = null) {
     this.keys = new Map();
@@ -88,12 +95,41 @@ export class PseudonymService {
     }
   }
 
+  // Installs the erasure predicate. The caller owns DSR state and its persistence; this
+  // service only refuses to mint or reuse keys for buyers the predicate marks erased.
+  blockErased(isErased: (buyer_id: string) => boolean): void {
+    this.erasedCheck = isErased;
+  }
+
+  isErased(buyer_id: string): boolean {
+    return this.erasedCheck ? this.erasedCheck(buyer_id) : false;
+  }
+
   // Deterministic pseudonym for a buyer_id. Creates the buyer's key on first use.
   // Touches last_used_at IN MEMORY on every call (keyFor does this); persistence is
   // LAZY — we do not write to disk on every pseudonymize (that would amplify writes on
   // the hot append path). last_used_at is flushed on key creation, shred, and sweep.
   pseudonymize(buyer_id: string): string {
+    if (this.isErased(buyer_id)) {
+      // Last line of defence: never mint a fresh key for an erased buyer. The message
+      // must not include the identifier.
+      throw new Error("[pseudonym] Refusing to pseudonymize an erased buyer");
+    }
     const key = this.keyFor(buyer_id);
+    return this.hmacPseudonym(key, buyer_id);
+  }
+
+  // Read-only lookup: same pseudonym as pseudonymize() when a key exists, else null.
+  // Never creates, saves, or refreshes last_used_at, so an inactivity sweep can still
+  // expire the key. Also works for an erased buyer whose key survived a crash, which
+  // lets the erasure finish.
+  lookup(buyer_id: string): string | null {
+    const existing = this.keys.get(buyer_id);
+    if (!existing) return null;
+    return this.hmacPseudonym(existing.key, buyer_id);
+  }
+
+  private hmacPseudonym(key: string, buyer_id: string): string {
     const mac = createHmac("sha256", Buffer.from(key, "hex")).update(buyer_id, "utf8").digest("hex");
     return PSEUDONYM_PREFIX + mac;
   }
@@ -106,11 +142,16 @@ export class PseudonymService {
     if (typeof raw !== "string" || raw === "" || raw.startsWith(PSEUDONYM_PREFIX)) {
       return { ...payload };
     }
+    if (this.isErased(raw)) {
+      const copy = { ...payload };
+      delete copy["buyer_id"];
+      return copy;
+    }
     return { ...payload, buyer_id: this.pseudonymize(raw) };
   }
 
-  // Crypto-shred: destroy the buyer's key. Their ledger entries become irreversibly
-  // anonymous; the hash-chain is untouched. Returns false if no key existed.
+  // Crypto-shred: destroy the buyer's key, so the node can no longer match their ledger
+  // entries to them. The hash-chain is untouched. Returns false if no key existed.
   shred(buyer_id: string): boolean {
     const existed = this.keys.delete(buyer_id);
     if (existed) this.save();
@@ -119,8 +160,9 @@ export class PseudonymService {
 
   // Retention by inactivity (A3-aligned automatic crypto-shred). Destroy every key
   // whose last_used_at is strictly older than `cutoffMs`. Same semantics as shred():
-  // the deleted buyers' ledger entries become irreversibly anonymous, the hash-chain
-  // is untouched, and a re-appearing buyer gets a FRESH (unlinkable) key. Persists once
+  // the node can no longer match the deleted buyers' ledger entries, the hash-chain
+  // is untouched, and a buyer re-appearing after inactivity gets a FRESH (unlinkable)
+  // key (never an erased buyer, which blockErased() keeps from getting one). Persists once
   // if anything was deleted. Returns the number of keys shredded.
   //
   // NOTE (governance): this automatic caducity is NOT logged in the ledger — doing so

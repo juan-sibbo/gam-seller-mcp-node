@@ -45,6 +45,9 @@ export interface RevokedToken {
 export async function issueBuyerToken(buyerId: string): Promise<IssuedToken> {
   const audit = await openVerifiedAudit();
   const { ledger, anchor, pseudonyms } = audit;
+  if (pseudonyms.isErased(buyerId)) {
+    throw new Error("[issue] refused — this buyer_id was erased (Art. 17) and stays denied. No token was issued.");
+  }
   // The key first: a corrupt one must refuse the command before a new volume is initialized.
   const keyPair = await loadOrCreateKeyPair();
   ensureGenesisAnchor(ledger, anchor);
@@ -62,7 +65,8 @@ export async function issueBuyerToken(buyerId: string): Promise<IssuedToken> {
 
 // Add a jti to the durable denylist, which prevails over a valid signature, and audit it. The
 // entry is kept only until the token would have expired naturally. buyerId is known only when
-// revoking from the token itself (its sub).
+// revoking from the token itself (its sub); for an erased buyer the ledger omits it (no key is
+// minted or reused).
 export async function revokeBuyerToken(
   jti: string,
   expiresAtMs: number,

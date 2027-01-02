@@ -7,6 +7,7 @@ import { DEV_ARCHIVE_PATH } from "./retention.js";
 import { DEV_DENYLIST_PATH } from "../identity/denylist.js";
 import { DEV_INTENT_PATH } from "../intent/store.js";
 import { EventClass, type AuditEvent } from "./event.js";
+import { DEV_DSR_STATE_PATH, erasedBuyerCheck, loadDsrState } from "../policy/dsr-state.js";
 
 // Verified audit opening — the read-only classification/verification a node performs before
 // serving any request, plus the genesis/head anchoring helpers and the startup dependency checks
@@ -263,6 +264,10 @@ export async function openVerifiedAudit(env: NodeJS.ProcessEnv = process.env): P
   } else if (state === "restored") {
     assertRestoredDependencies(ledger, Date.now());
   }
+
+  // Read-only DSR overlay: refuse to mint or reuse keys for erased buyers. A corrupt overlay
+  // fails the opening with loadDsrState's error (fail-closed).
+  pseudonyms.blockErased(erasedBuyerCheck(loadDsrState(DEV_DSR_STATE_PATH)));
 
   return { ledger, anchor, pseudonyms, state };
 }

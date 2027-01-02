@@ -49,6 +49,39 @@
   source have no network time zone, so they still answer periods that are over: do not use them as a
   commercial offer.
 
+### Breaking — DSR commands and erased buyers
+
+- **`restrict` and `unrestrict` return code 4 when they do not apply.** `restrict` on an unknown buyer
+  used to print `NO-OP` and return 0 with nothing restricted. `unrestrict` on an unknown or erased
+  buyer also returns 4. Scripts that expect 0 must handle 4. Repeating a restriction already in force
+  still returns 0.
+- **The DSR commands honour `MCP_REQUIRE_OPERATOR_CONFIG`.** With it, they refuse to run on the bundled
+  example config. Without it, they warn on stderr.
+- **`issue-token` refuses an erased buyer.** It exits with code 1 and issues no token.
+- **`issue-token` and `revoke-token` read `dsr-state.json`.** If it is damaged or unreadable they stop,
+  as the node already did. The guide explains what to do when a revocation is urgent.
+- **`pseudonym` can be `null` in an export.** It is `null` when the node holds no key for the buyer.
+  The export adds `status` with `in_config`, `restricted` and `erased`; the `suppress` result adds
+  `already_erased` and `restriction_removed`.
+
+### Fixed — an erased buyer no longer regains an identity
+
+- **No new key after an erasure.** A call with a token of an erased buyer, `issue-token`,
+  `revoke-token` or `export` created a new pseudonym key and wrote the plain `buyer_id` back to
+  `pseudonym-keys.json`. Now none of them does. Rejected calls are recorded without the buyer; the
+  caller still gets `AUTH_FAILED`.
+- **`export` is read-only for keys.** It no longer creates a key for a buyer the node does not know.
+- **A failed save no longer changes memory.** If `dsr-state.json` cannot be saved, a restriction, its
+  removal or an erasure is not applied in memory either, so repeating it works.
+- **The `suppress` message no longer promises irreversible anonymity.** It reports the local key only.
+  The guide lists what an erasure does not reach.
+- **Recovery guide.** `docs/PUBLISHER-DEPLOYMENT.md` explains how to restore lost restrictions and what
+  to check before starting the node.
+
+**Operators who erased a buyer with an earlier version:** if that buyer was exported, called the node
+or had a token issued or revoked afterwards, a new key may exist. Stop the node and run `suppress`
+again for each erased buyer in your record.
+
 ### Fixed — DSR restrictions no longer depend on the config
 
 - **A restriction (Art. 18) is kept when the buyer is not in `entitlements.json`.** Before, loading

@@ -102,8 +102,13 @@ export class AuditLedger {
     options: { buyer_id?: string; request_id?: string } = {}
   ): AuditEvent {
     // Pseudonymize before hashing — the chain must never cover raw buyer_id.
+    // An erased buyer is recorded without buyer_id (same as an absent one) so a token
+    // revocation is still audited without recreating the destroyed key.
     const safePayload = this.pseudonyms.pseudonymizePayload(payload);
-    const safeBuyerId = options.buyer_id ? this.pseudonyms.pseudonymize(options.buyer_id) : undefined;
+    const safeBuyerId =
+      options.buyer_id && !this.pseudonyms.isErased(options.buyer_id)
+        ? this.pseudonyms.pseudonymize(options.buyer_id)
+        : undefined;
 
     const seq = this.baseSeq + this.entries.length;
     const prev_hash = this.entries.length === 0 ? this.carryPrevHash : this.entries[this.entries.length - 1].hash;
